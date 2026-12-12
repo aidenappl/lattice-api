@@ -66,7 +66,7 @@ rows in this database.
 
 ## Stack & dependencies
 
-- **Go 1.26** (`go.mod` declares `go 1.25.0`; Docker builds on `golang:1.26-alpine`).
+- **Go 1.26** (`go.mod` declares `go 1.26.12`; Docker builds on `golang:1.26-alpine`).
 - **Router:** `github.com/gorilla/mux` v1.8.1 — subrouters for `/auth` and `/admin`.
 - **WebSocket:** `github.com/gorilla/websocket` v1.5.3 — both the worker hub and the admin hub.
 - **SQL builder:** `github.com/Masterminds/squirrel` v1.5.4, imported as `sq`. **No ORM.**
@@ -1405,7 +1405,7 @@ subject carries the marker.
   when the image is unchanged, which is what you want after an env-var change. Every attempt writes
   its outcome to the audit log (`resource_type: api`), which is the durable record — the HTTP
   response necessarily goes out before the container is replaced.
-- **Image:** multi-stage `golang:1.26-alpine` → `alpine:3.19`, static `CGO_ENABLED=0` build with
+- **Image:** multi-stage `golang:1.26-alpine` → `alpine:3.24`, static `CGO_ENABLED=0` build with
   `-ldflags="-w -s -X main.Version=${VERSION}"`, `EXPOSE 8000`, Docker `HEALTHCHECK` hitting
   `/healthcheck`. Pushed to `registry.appleby.cloud/lattice-api`.
 - **CI** (`.github/workflows/build-and-deploy.yml`): on push to `main`, resolves a version (a
