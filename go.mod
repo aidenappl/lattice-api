@@ -12,7 +12,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/mattn/go-shellwords v1.0.17
 	github.com/rs/cors v1.11.1
-	golang.org/x/crypto v0.50.0
+	golang.org/x/crypto v0.61.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -24,6 +24,6 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/lann/builder v0.0.0-20180802200727-47ae307949d0 // indirect
 	github.com/lann/ps v0.0.0-20150810152359-62de8c46ede0 // indirect
-	golang.org/x/image v0.44.0 // indirect
-	golang.org/x/oauth2 v0.36.0 // indirect
+	golang.org/x/image v0.49.0 // indirect
+	golang.org/x/oauth2 v0.38.0 // indirect
 )
