@@ -1219,6 +1219,15 @@ them through the API.
 | GET / POST | `/stacks/{id}/deploy-tokens` | `HandleListDeployTokens` / `HandleCreateDeployToken` `[A]` |
 | DELETE | `/deploy-tokens/{id}` | `HandleDeleteDeployToken` `[A]` |
 
+**A stopped stack stays stopped (APL-677).** `stop-all` sets `stacks.stopped` (migration 029) and
+`start-all` clears it. While it is set, `POST /api/deploy/{token}` (full stack or `?container=`)
+answers 409 instead of recreating, so a merge in the stack's repo cannot start a stack an operator
+stopped. A container's own status cannot carry this: the runner reports every exited container,
+crashed or stopped, as `stopped`. The flag is read and written only by
+`query/stack_stopped.query.go`, not `stackColumns`, so if 029 has not applied every stack query
+still works and the guard degrades to "not stopped" (logged). The dashboard's Recreate/Deploy and
+automations are explicit actions and are not blocked.
+
 **Containers**
 
 | Method | Path | Handler |

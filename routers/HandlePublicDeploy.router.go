@@ -52,6 +52,18 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// APL-677: a stack an operator stopped (stop-all) stays stopped. A CI
+	// deploy would otherwise recreate and start it. Start the stack in Lattice
+	// to resume token deploys. An unreadable flag (migration 029 not applied)
+	// is treated as not stopped, so deploys keep working.
+	if stopped, sErr := query.IsStackStopped(db.DB, stack.ID); sErr != nil {
+		logger.WarnCtx(r.Context(), "deploy", "could not read stack stop intent; deploying", logger.F{"stack_id": stack.ID, "error": sErr})
+	} else if stopped {
+		logger.InfoCtx(r.Context(), "deploy", "token deploy refused: stack stopped by an operator", logger.F{"stack_id": stack.ID, "stack": stack.Name, "deploy_token_id": dt.ID})
+		responder.SendError(w, http.StatusConflict, fmt.Sprintf("stack %q was stopped in Lattice; start it there to resume deploys", stack.Name))
+		return
+	}
+
 	// If ?container=name is specified, only recreate that single container
 	// instead of doing a full stack deployment.
 	if containerName := r.URL.Query().Get("container"); containerName != "" {
