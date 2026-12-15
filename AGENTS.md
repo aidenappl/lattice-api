@@ -240,14 +240,28 @@ This repo follows the global Go standards. Specifics and deviations:
   Structs `{Entity}.struct.go` PascalCase. Constants `SCREAMING_SNAKE_CASE`.
 - **Nullable columns are pointers** (`*string`, `*int`, `*time.Time`). `PasswordHash` and
   `TokensRevokedAt` carry `json:"-"` so they never serialize.
-- **Env-var interpolation in deploy specs.** When building container specs the deploy path
-  resolves `${VAR}` / `$VAR` references (compose semantics) against a merged map of
-  `global_env_vars` (decrypted, base layer) then stack-level env vars (override). References
-  are resolved both as whole values and embedded in longer strings (e.g. a DSN
-  `postgres://u:${DB_PASSWORD}@db/x`) in env vars, ports, volumes and health checks; unknown
-  references are left literal. See `resolveEnvRef` / `resolveVarsInValue` in
-  `HandleDeployStack.router.go`. Memory limits are
-  stored in MB and converted to bytes (`*1024*1024`) before being sent to the runner.
+- **What Lattice interpolates (APL-666).** Compose files are stored as written; the deploy path
+  (`specBuilder`, so dashboard, CI-token and rollback deploys alike) resolves references in
+  container **env vars, port mappings, volumes and health checks** against a merged map of
+  `global_env_vars` (decrypted, base layer) then stack-level env vars (override); health checks
+  also see the container's own env. Image, tag, command and entrypoint are **not** interpolated.
+  Forms, as in Compose, whole values and embedded in longer strings
+  (`postgres://u:${DB_PASSWORD}@db/x`) alike — `routers/env_interpolate.go`:
+
+  | Form | Result |
+  |------|--------|
+  | `$VAR`, `${VAR}` | the value; **left as written when VAR is undefined** (Compose would empty it) |
+  | `${VAR:-def}` / `${VAR-def}` | `def` when VAR is unset or empty / unset |
+  | `${VAR:?msg}` / `${VAR?msg}` | **fails the deploy with a 400** naming the container, field and VAR when unset or empty / unset |
+  | `${VAR:+alt}` / `${VAR+alt}` | `alt` when VAR is set and non-empty / set, else empty |
+  | `$$` | a literal `$` |
+
+  A defined-but-empty value is `""` or JSON `null`. A whole-value reference keeps the variable's
+  type (a number stays a number); defaults are literal text (no nested `${}`). Self-update's
+  `composeReadsVar` uses the same pattern to decide whether the host compose file reads a tag
+  variable.
+- **Memory limits** are stored in MB and converted to bytes (`*1024*1024`) before being sent to
+  the runner.
 - **One deploy-spec builder.** Dashboard deploys, CI-token deploys and rollbacks all build runner
   specs through `specBuilder` (`routers/deploy_spec.go`). **Add a new container field there and
   only there**: before it existed each path had its own copy, and CI deploys and rollbacks had

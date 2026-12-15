@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -38,6 +39,26 @@ type specBuilder struct {
 type specError struct {
 	message string
 	err     error
+	// status is the HTTP status to answer with; zero means 500.
+	status int
+}
+
+// httpStatus is the status a handler answers a specError with.
+func (e *specError) httpStatus() int {
+	if e.status == 0 {
+		return http.StatusInternalServerError
+	}
+	return e.status
+}
+
+// varError is a ${VAR?msg} / ${VAR:?msg} that failed: the deploy's own config
+// is incomplete, so it is the client's error and names the variable.
+func varError(c structs.Container, field string, err error) *specError {
+	return &specError{
+		message: "a required stack variable is missing a value",
+		err:     fmt.Errorf("container %s %s: %w", c.Name, field, err),
+		status:  http.StatusBadRequest,
+	}
 }
 
 func newSpecBuilder(ctx context.Context, stackID int, composeYAML *string, env map[string]any, rollback bool) *specBuilder {
@@ -106,7 +127,7 @@ func (b *specBuilder) build(c structs.Container, image, tag string) (map[string]
 
 	aliases, err := parseNetworkAliases(c.NetworkAliases)
 	if err != nil {
-		return nil, &specError{"network aliases could not be read", fmt.Errorf("container %s: %w", c.Name, err)}
+		return nil, &specError{message: "network aliases could not be read", err: fmt.Errorf("container %s: %w", c.Name, err)}
 	}
 	for _, a := range b.composeAliases[c.Name] {
 		found := false
@@ -129,13 +150,17 @@ func (b *specBuilder) build(c structs.Container, image, tag string) (map[string]
 		if err := json.Unmarshal([]byte(*c.PortMappings), &pm); err != nil {
 			b.skipField(c, "port_mappings", err)
 		} else {
-			spec["port_mappings"] = resolveVarsInValue(pm, b.env)
+			resolved, err := resolveVarsInValue(pm, b.env)
+			if err != nil {
+				return nil, varError(c, "port_mappings", err)
+			}
+			spec["port_mappings"] = resolved
 		}
 	}
 
 	ev, err := parseContainerEnvVars(c.EnvVars)
 	if err != nil {
-		return nil, &specError{"container env vars could not be read", fmt.Errorf("container %s: %w", c.Name, err)}
+		return nil, &specError{message: "container env vars could not be read", err: fmt.Errorf("container %s: %w", c.Name, err)}
 	}
 	if ev != nil {
 		// Compose semantics: only the keys defined for the service, with ${VAR}
@@ -143,7 +168,11 @@ func (b *specBuilder) build(c structs.Container, image, tag string) (map[string]
 		// embedded ones (postgres://user:${DB_PASSWORD}@host/db) alike.
 		merged := make(map[string]any, len(ev))
 		for k, v := range ev {
-			merged[k] = resolveVarsInValue(v, b.env)
+			resolved, err := resolveVarsInValue(v, b.env)
+			if err != nil {
+				return nil, varError(c, "env "+k, err)
+			}
+			merged[k] = resolved
 		}
 		spec["env_vars"] = merged
 	}
@@ -153,7 +182,11 @@ func (b *specBuilder) build(c structs.Container, image, tag string) (map[string]
 		if err := json.Unmarshal([]byte(*c.Volumes), &vol); err != nil {
 			b.skipField(c, "volumes", err)
 		} else {
-			spec["volumes"] = resolveVarsInValue(vol, b.env)
+			resolved, err := resolveVarsInValue(vol, b.env)
+			if err != nil {
+				return nil, varError(c, "volumes", err)
+			}
+			spec["volumes"] = resolved
 		}
 	}
 
@@ -197,7 +230,11 @@ func (b *specBuilder) build(c structs.Container, image, tag string) (map[string]
 					all[k] = v
 				}
 			}
-			spec["health_check"] = resolveVarsInValue(hc, all)
+			resolved, err := resolveVarsInValue(hc, all)
+			if err != nil {
+				return nil, varError(c, "health_check", err)
+			}
+			spec["health_check"] = resolved
 		}
 	}
 

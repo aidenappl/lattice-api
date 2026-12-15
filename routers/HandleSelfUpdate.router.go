@@ -198,7 +198,20 @@ func composeInterpolatesVar(varName string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("failed to read %s: %w", composeFilePath(), err)
 	}
-	return strings.Contains(string(data), "${"+varName), nil
+	return composeReadsVar(string(data), varName), nil
+}
+
+// composeReadsVar reports whether compose text references varName in any
+// interpolation form ($VAR, ${VAR}, ${VAR:-x}, ${VAR?x}, ...). A $$ escape is
+// a literal dollar, not a reference, and ${VAR_OTHER} is a different variable.
+func composeReadsVar(compose, varName string) bool {
+	for _, loc := range envRefPattern.FindAllStringSubmatchIndex(compose, -1) {
+		g := submatches(compose, loc)
+		if g[1] == varName || g[4] == varName {
+			return true
+		}
+	}
+	return false
 }
 
 // upsertEnvVar sets key=value in a docker env file, replacing an existing
