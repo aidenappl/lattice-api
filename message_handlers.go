@@ -333,23 +333,23 @@ func handleDeploymentProgress(ctx context.Context, payload map[string]any) {
 			}
 
 			// Update container statuses within the same transaction
+			containersWritten := false
 			if status == "deployed" || status == "failed" {
-				containerStatus := "running"
-				if status == "failed" {
-					containerStatus = "error"
-				}
 				dcs, err := query.ListDeploymentContainers(tx, int(deploymentID))
 				if err != nil {
 					logger.ErrorCtx(ctx, "deploy", "failed to list deployment containers for status update", logger.F{"deployment_id": int(deploymentID), "error": err})
 				} else if dcs != nil {
+					now := time.Now().UTC()
 					for _, dc := range *dcs {
-						s := containerStatus
+						req := deploymentCompletionContainerUpdate(status, now)
 						// Logged, not fatal: the deployment's own outcome still has to be
 						// recorded, and the next container_sync corrects the container.
-						if _, err := query.UpdateContainer(tx, dc.ContainerID, query.UpdateContainerRequest{Status: &s}); err != nil {
+						if _, err := query.UpdateContainer(tx, dc.ContainerID, req); err != nil {
 							logger.ErrorCtx(ctx, "deploy", "failed to update container status for deployment completion", logger.F{
-								"deployment_id": int(deploymentID), "container_id": dc.ContainerID, "status": s, "error": err,
+								"deployment_id": int(deploymentID), "container_id": dc.ContainerID, "status": *req.Status, "error": err,
 							})
+						} else {
+							containersWritten = true
 						}
 					}
 				}
@@ -358,6 +358,11 @@ func handleDeploymentProgress(ctx context.Context, payload map[string]any) {
 			if err := tx.Commit(); err != nil {
 				logger.ErrorCtx(ctx, "deploy", "failed to commit deployment completion", logger.F{"deployment_id": int(deploymentID), "error": err})
 				return
+			}
+			if containersWritten {
+				// The name cache still holds the pre-deploy status; container_sync
+				// and health reports compare against it.
+				containerNameCache.InvalidateAll()
 			}
 			logger.InfoCtx(ctx, "deploy", "updated deployment/stack status", logger.F{"deployment_id": int(deploymentID), "status": status, "stack_id": dep.StackID})
 			switch status {
@@ -400,6 +405,23 @@ func handleDeploymentProgress(ctx context.Context, payload map[string]any) {
 			}
 		}
 	}
+}
+
+// deploymentCompletionContainerUpdate is what a settled deployment writes to
+// each of its containers. A successful deploy recreated every one of them, so
+// it also stamps started_at (APL-672): a rolling deploy never stops a container
+// as far as container_sync can see (the new one runs beside the old under the
+// same canonical name) and sends no container_status action, so neither path
+// that sets started_at ever fired, and a redeployed container kept the start
+// time of the one it replaced. A failed deploy rolled back to, or left, the
+// previous containers, whose start time is unchanged.
+func deploymentCompletionContainerUpdate(status string, now time.Time) query.UpdateContainerRequest {
+	if status == "failed" {
+		s := "error"
+		return query.UpdateContainerRequest{Status: &s}
+	}
+	s := "running"
+	return query.UpdateContainerRequest{Status: &s, StartedAt: &now}
 }
 
 // logDeploymentProgress logs one progress message from the runner. The
