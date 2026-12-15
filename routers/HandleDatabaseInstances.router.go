@@ -339,7 +339,7 @@ func (h *DatabaseHandler) HandleCreateDatabaseInstance(w http.ResponseWriter, r 
 		}
 	}
 
-	containerName := "lattice-db-" + body.Name
+	containerName := DatabaseContainerPrefix + body.Name
 	volumeName := "lattice-dbdata-" + body.Name
 
 	// Generate random passwords if not provided
@@ -516,6 +516,11 @@ func (h *DatabaseHandler) beginDeleteWithFinalSnapshot(w http.ResponseWriter, r 
 // a deliberate, documented number rather than an accident of two defaults
 // meeting.
 const defaultBinlogRetentionSeconds = 7 * 24 * 60 * 60
+
+// DatabaseContainerPrefix names every managed database container
+// ("lattice-db-<instance name>"). Those containers live in database_instances,
+// not containers, so anything resolving a container name must know the prefix.
+const DatabaseContainerPrefix = "lattice-db-"
 
 const errScheduleNeedsDestination = "a snapshot schedule requires a backup destination; set backup_destination_id, or clear snapshot_schedule"
 

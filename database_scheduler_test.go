@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"time"
+
+	"github.com/aidenappl/lattice-api/structs"
 )
 
 func testScheduler() *databaseScheduler {
@@ -97,5 +99,37 @@ func TestRunTimeoutExistsToUnblockOverrunSkipping(t *testing.T) {
 	if snapshotRunTimeout < schedulerCatchUpWindow {
 		t.Errorf("run timeout (%s) shorter than the catch-up window (%s) would fail runs that are merely late",
 			snapshotRunTimeout, schedulerCatchUpWindow)
+	}
+}
+
+func TestSlotPredatesInstance(t *testing.T) {
+	created := time.Date(2026, 12, 14, 23, 56, 7, 0, time.UTC)
+	tests := []struct {
+		name    string
+		slot    time.Time
+		created time.Time
+		want    bool
+	}{
+		{"slot hours before creation (the SNSDB case)", time.Date(2026, 12, 14, 3, 25, 0, 0, time.UTC), created, true},
+		{"slot one second before creation", created.Add(-time.Second), created, true},
+		{"slot at creation", created, created, false},
+		{"slot after creation", created.Add(time.Hour), created, false},
+		{"unknown creation time never suppresses a slot", created.Add(-time.Hour), time.Time{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := slotPredatesInstance(tt.slot, tt.created); got != tt.want {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStuckRunPhase(t *testing.T) {
+	if got := stuckRunPhase(string(structs.SnapshotRunClaimed)); got != "claimed (never dispatched)" {
+		t.Fatalf("claimed: %q", got)
+	}
+	if got := stuckRunPhase(string(structs.SnapshotRunRunning)); got != "dispatched" {
+		t.Fatalf("running: %q", got)
 	}
 }

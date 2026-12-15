@@ -197,18 +197,43 @@ func FindRunBySnapshotID(engine db.Queryable, snapshotID int) (*structs.Database
 	return run, nil
 }
 
-// ListStuckSnapshotRuns returns runs dispatched before cutoff that never
-// finished — a dispatched command whose worker never replied.
-func ListStuckSnapshotRuns(engine db.Queryable, cutoff time.Time) ([]structs.DatabaseSnapshotRun, error) {
-	q := sq.Select(databaseSnapshotRunColumns...).
+// stuckSnapshotRunsQuery selects runs that have been in flight since before
+// cutoff, judged by when the scheduler acted on them — never by the slot.
+//
+// ⚠️ Not scheduled_at. A slot is claimed when the scheduler gets to it, which
+// can be long after its nominal time: a just-created instance claims the most
+// recent past slot (hours old), and the stale-slot skip lands moments later.
+// Judging by scheduled_at made the sweeper fail that freshly-claimed run in
+// between, logging "scheduled snapshot run timed out" for a database seconds
+// old (SNSDB, 2026-12-14).
+//
+//   - running: measured from dispatched_at, the moment the command left. Falls
+//     back to inserted_at only if a running row somehow has no dispatch time.
+//   - claimed: measured from inserted_at, the moment of the claim. A claim is
+//     settled within one tick, so a claim older than the timeout means the
+//     control plane died between claim and dispatch; reaping it is what stops
+//     HasRunInFlight blocking the schedule forever.
+func stuckSnapshotRunsQuery(cutoff time.Time) sq.SelectBuilder {
+	return sq.Select(databaseSnapshotRunColumns...).
 		From("database_snapshot_runs").
-		Where(sq.Eq{"database_snapshot_runs.status": []string{
-			string(structs.SnapshotRunClaimed), string(structs.SnapshotRunRunning),
-		}}).
-		Where(sq.Lt{"database_snapshot_runs.scheduled_at": cutoff}).
+		Where(sq.Or{
+			sq.And{
+				sq.Eq{"database_snapshot_runs.status": string(structs.SnapshotRunRunning)},
+				sq.Expr("COALESCE(database_snapshot_runs.dispatched_at, database_snapshot_runs.inserted_at) < ?", cutoff),
+			},
+			sq.And{
+				sq.Eq{"database_snapshot_runs.status": string(structs.SnapshotRunClaimed)},
+				sq.Lt{"database_snapshot_runs.inserted_at": cutoff},
+			},
+		}).
 		Limit(uint64(db.MAX_LIMIT))
+}
 
-	qStr, args, err := q.ToSql()
+// ListStuckSnapshotRuns returns runs in flight since before cutoff that never
+// finished: a dispatched command whose worker never replied, or a claim the
+// control plane never got to dispatch.
+func ListStuckSnapshotRuns(engine db.Queryable, cutoff time.Time) ([]structs.DatabaseSnapshotRun, error) {
+	qStr, args, err := stuckSnapshotRunsQuery(cutoff).ToSql()
 	if err != nil {
 		return nil, fmt.Errorf("failed to build sql query: %w", err)
 	}
