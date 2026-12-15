@@ -96,6 +96,15 @@ func (h *ContainerActionHandler) stackBulkAction(
 		})
 	}
 
+	// APL-677: record the operator's intent so a deploy token (CI) does not
+	// start a stack someone stopped on purpose. Best effort: a failure here
+	// only weakens that guard, so it is logged, not returned.
+	if action == socket.MsgStop || action == socket.MsgStart {
+		if err := query.SetStackStopped(db.DB, stackID, action == socket.MsgStop); err != nil {
+			logger.ErrorCtx(r.Context(), "stack", "could not record stack stop intent", logger.F{"stack_id": stackID, "action": action, "error": err})
+		}
+	}
+
 	logAudit(r, label, "stack", intPtr(stackID), strPtr(fmt.Sprintf("%d containers", count)))
 	responder.New(w, map[string]any{"count": count, "failed": failed}, fmt.Sprintf("%s command sent to %d containers", label, count))
 }
