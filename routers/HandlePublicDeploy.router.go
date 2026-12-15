@@ -120,7 +120,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 	for _, c := range *containers {
 		spec, specErr := sb.build(c, c.Image, c.Tag)
 		if specErr != nil {
-			responder.SendError(w, http.StatusInternalServerError, specErr.message, specErr.err)
+			responder.SendError(w, specErr.httpStatus(), specErr.message, specErr.err)
 			return
 		}
 		containerSpecs = append(containerSpecs, spec)

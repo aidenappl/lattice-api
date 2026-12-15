@@ -116,7 +116,7 @@ func (h *DeployHandler) HandleRollbackDeployment(w http.ResponseWriter, r *http.
 
 		spec, specErr := sb.build(*c, dc.Image, dc.Tag)
 		if specErr != nil {
-			responder.SendError(w, http.StatusInternalServerError, specErr.message, specErr.err)
+			responder.SendError(w, specErr.httpStatus(), specErr.message, specErr.err)
 			return
 		}
 		containerSpecs = append(containerSpecs, spec)

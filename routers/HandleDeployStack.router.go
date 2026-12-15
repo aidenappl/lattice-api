@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -151,7 +150,7 @@ func (h *DeployHandler) HandleDeployStack(w http.ResponseWriter, r *http.Request
 	for _, c := range *containers {
 		spec, specErr := sb.build(c, c.Image, c.Tag)
 		if specErr != nil {
-			responder.SendError(w, http.StatusInternalServerError, specErr.message, specErr.err)
+			responder.SendError(w, specErr.httpStatus(), specErr.message, specErr.err)
 			return
 		}
 		containerSpecs = append(containerSpecs, spec)
@@ -282,71 +281,4 @@ func (h *DeployHandler) HandleDeployStack(w http.ResponseWriter, r *http.Request
 	}
 	logAudit(r, "deploy", "stack", intPtr(stackID), strPtr(deployAuditDetails))
 	responder.NewCreated(w, deployment, "deployment created and sent to worker")
-}
-
-// resolveEnvRef checks if s is a compose-style variable reference (${VAR} or $VAR)
-// and, if so, returns the corresponding value from envVars. Returns ("", false) if
-// s is not a reference or the variable is not present in envVars.
-func resolveEnvRef(s string, envVars map[string]any) (any, bool) {
-	var name string
-	switch {
-	case strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}"):
-		name = s[2 : len(s)-1]
-	case strings.HasPrefix(s, "$"):
-		name = s[1:]
-	default:
-		return nil, false
-	}
-	if name == "" {
-		return nil, false
-	}
-	if v, ok := envVars[name]; ok {
-		return v, true
-	}
-	return nil, false
-}
-
-var envRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
-
-// interpolateEnvRefs replaces ${VAR} and $VAR occurrences inside s using
-// stack-level env vars. Unknown variables are left unchanged.
-func interpolateEnvRefs(s string, envVars map[string]any) string {
-	return envRefPattern.ReplaceAllStringFunc(s, func(match string) string {
-		if resolved, ok := resolveEnvRef(match, envVars); ok {
-			return fmt.Sprint(resolved)
-		}
-		return match
-	})
-}
-
-// resolveVarsInValue recursively resolves environment variable references in any value.
-// Handles strings (${VAR} syntax), maps, and slices.
-func resolveVarsInValue(val any, envVars map[string]any) any {
-	switch v := val.(type) {
-	case string:
-		// Try to resolve as an environment variable reference
-		if resolved, ok := resolveEnvRef(v, envVars); ok {
-			return resolved
-		}
-		// Resolve embedded references in larger strings, e.g.
-		// "http://localhost:${PORT}/healthcheck".
-		return interpolateEnvRefs(v, envVars)
-	case map[string]any:
-		// Recursively resolve all values in the map
-		result := make(map[string]any, len(v))
-		for k, value := range v {
-			result[k] = resolveVarsInValue(value, envVars)
-		}
-		return result
-	case []any:
-		// Recursively resolve all elements in the slice
-		result := make([]any, len(v))
-		for i, value := range v {
-			result[i] = resolveVarsInValue(value, envVars)
-		}
-		return result
-	default:
-		// For other types (int, float, bool, nil), return as-is
-		return val
-	}
 }
