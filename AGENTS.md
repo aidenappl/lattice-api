@@ -292,6 +292,15 @@ This repo follows the global Go standards. Specifics and deviations:
   actions write `paused`, and both failed with Error 1265, leaving the old status in place. The
   allowed values are `structs.ContainerStatus` (`IsValid`); `handleContainerSync` drops an unknown
   one with a warning instead of storing it. Add a new status there, not in SQL.
+- **`containers.started_at` has three writers** (APL-672): a `container_status` action (`start`,
+  `restart`, `recreate`, `unpause`), a `container_sync` transition from non-running to `running`, and
+  **deployment completion** (`deploymentCompletionContainerUpdate`: a `deployed` stamps every
+  deployment container's `started_at`; `failed` leaves it). A rolling deploy hits neither of the first
+  two (no action is sent, and the canonical name never stops running in a sync), so before this a
+  redeployed container kept the start time of the one it replaced. Every container endpoint reads the
+  same row through `containerColumns`, so there is no list/single divergence to fix;
+  `TestContainerStartedAtAgreesAcrossEndpointsAfterUpdate` pins that. `/search` returns no
+  `started_at` at all.
 - **`deployment_strategy` is validated in the handler** (`structs.DeploymentStrategy.IsValid`:
   `rolling`, `blue-green`, `canary`) on stack create, update, compose import and stack-export
   import, answering 400. The columns are still ENUMs, so an unchecked value is a 500 (Error 1265).
