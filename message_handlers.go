@@ -18,6 +18,7 @@ import (
 	"github.com/aidenappl/lattice-api/logger"
 	"github.com/aidenappl/lattice-api/mailer"
 	"github.com/aidenappl/lattice-api/query"
+	"github.com/aidenappl/lattice-api/routers"
 	"github.com/aidenappl/lattice-api/structs"
 	"github.com/aidenappl/lattice-api/webhooks"
 )
@@ -769,6 +770,17 @@ func handleContainerSync(payload map[string]any) {
 	}
 }
 
+// isDatabaseContainerName reports whether a container is a managed database.
+//
+// Those live in database_instances, not containers, so the name lookup misses
+// by design. The line is still stored with its container_name and a NULL
+// container_id, which is exactly what GET /database-instances/{id}/logs reads
+// (its fallback matches by name). Warning about them fired every unmanagedTTL
+// for every database (lattice-db-NexusDB2, lattice-db-SNSDB, 2026-12-14).
+func isDatabaseContainerName(name string) bool {
+	return strings.HasPrefix(name, routers.DatabaseContainerPrefix) && len(name) > len(routers.DatabaseContainerPrefix)
+}
+
 func handleContainerLog(workerID int, payload map[string]any) {
 	message, ok := payload["message"].(string)
 	if !ok || message == "" {
@@ -793,7 +805,7 @@ func handleContainerLog(workerID int, payload map[string]any) {
 		if c, err := containerNameCache.LookupForLog(name); err == nil {
 			req.ContainerID = &c.ID
 			stackID = c.StackID
-		} else if !errors.Is(err, errUnmanagedContainer) {
+		} else if !errors.Is(err, errUnmanagedContainer) && !isDatabaseContainerName(name) {
 			logger.WarnCtx(context.Background(), "container", "could not resolve container name to ID", logger.F{"container_name": name, "error": err})
 		}
 	}

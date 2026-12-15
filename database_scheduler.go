@@ -178,6 +178,13 @@ func (s *databaseScheduler) dispatchDue(ctx context.Context) {
 			period = fires[0].Sub(fires[1])
 		}
 
+		// A slot from before the instance existed was never owed. Claiming it
+		// produced a skipped "stale slot" row (and, racing the sweeper, a false
+		// "timed out" error) for every database created between slots.
+		if slotPredatesInstance(slot, instance.InsertedAt) {
+			continue
+		}
+
 		// Hold the slot until its jittered moment, so instances sharing a cron
 		// expression do not all start at once. A destination that throttles under
 		// a synchronised burst fails *every* backup and produces N alerts for one
@@ -188,6 +195,12 @@ func (s *databaseScheduler) dispatchDue(ctx context.Context) {
 
 		s.dispatchSlot(ctx, instance, slot, now)
 	}
+}
+
+// slotPredatesInstance reports whether a nominal slot fell before the instance
+// was created, so nothing could have been owed for it.
+func slotPredatesInstance(slot, instanceInsertedAt time.Time) bool {
+	return !instanceInsertedAt.IsZero() && slot.Before(instanceInsertedAt)
 }
 
 func (s *databaseScheduler) dispatchSlot(ctx context.Context, instance structs.DatabaseInstance, slot, now time.Time) {
@@ -292,16 +305,26 @@ func (s *databaseScheduler) failStuckRuns(ctx context.Context) {
 	}
 	for _, run := range runs {
 		status := string(structs.SnapshotRunFailed)
-		reason := fmt.Sprintf("no result within %s of its scheduled time", snapshotRunTimeout)
+		reason := fmt.Sprintf("no result within %s of being %s", snapshotRunTimeout, stuckRunPhase(run.Status))
 		logSnapshotRunUpdateErr(ctx, run.ID, status, query.UpdateSnapshotRun(db.DB, run.ID, query.UpdateSnapshotRunRequest{
 			Status: &status, SkipReason: &reason, Finished: true,
 		}))
 		logger.ErrorCtx(ctx, "database", "scheduled snapshot run timed out", logger.F{
 			"database_instance_id": run.DatabaseInstanceID,
 			"scheduled_at":         run.ScheduledAt,
+			"dispatched_at":        run.DispatchedAt,
+			"status":               run.Status,
 			"run_id":               run.ID,
 		})
 	}
+}
+
+// stuckRunPhase names what a stuck run was waiting on, for its failure reason.
+func stuckRunPhase(status string) string {
+	if status == string(structs.SnapshotRunClaimed) {
+		return "claimed (never dispatched)"
+	}
+	return "dispatched"
 }
 
 // closeRunForSnapshot marks the run owning a snapshot finished. Called when a

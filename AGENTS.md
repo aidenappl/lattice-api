@@ -623,7 +623,11 @@ Database instances are **not** rows in `containers` — they are their own resou
 table, and their containers are labelled `managed-by=lattice`, `lattice-type=database`. Logs,
 lifecycle messages and exec are nonetheless shared with ordinary containers, because all three
 address a container by **name**, not by `containers.id`. That is why a managed database gets a log
-viewer and a console without being registered in `containers`.
+viewer and a console without being registered in `containers`. Its log lines are stored with a NULL
+`container_id` and served by `GET /database-instances/{id}/logs` through the name fallback, so
+`handleContainerLog` does **not** warn when a `routers.DatabaseContainerPrefix` (`lattice-db-`) name
+misses the container lookup (`isDatabaseContainerName`). It used to warn every 5 minutes per
+database, which read as lost logs when nothing was lost.
 
 **Status vocabulary** — `structs/DatabaseInstance.struct.go` defines `DatabaseStatus`
 (`pending` → `provisioning` → `running`, plus `stopped`, `restarting`, `degraded`, `deleting`,
@@ -731,7 +735,17 @@ logical run and take two backups.
 connected", "slot was 4h old"). Recording skips only in logs is exactly why "my scheduled backups
 quietly stopped" is a genre of incident. `GET /database-instances/{id}/runs` exposes them.
 
-Four deliberate behaviours, each with a test:
+Six deliberate behaviours, each with a test:
+
+- **A slot from before the instance existed is never claimed** (`slotPredatesInstance`). A database
+  created between slots used to claim the previous slot (hours old), record it as skipped, and race
+  the sweeper into a false "scheduled snapshot run timed out" ERROR (SNSDB, 2026-12-14).
+- **The sweeper judges a run by when the scheduler acted, never by its slot**
+  (`query.stuckSnapshotRunsQuery`): `running` from `dispatched_at`, `claimed` from `inserted_at` (the
+  claim). `scheduled_at` can be hours older than the claim, so it made fresh claims look stuck. A
+  `claimed` row is still reaped once its claim is older than `snapshotRunTimeout`, because a control
+  plane that died between claim and dispatch would otherwise block the schedule forever through
+  `HasRunInFlight`.
 
 - **Skip on overrun — never queue, never kill.** Killing a 90%-complete backup to start one that will
   also overrun guarantees you never complete a backup; queueing turns an overrun into an unbounded
