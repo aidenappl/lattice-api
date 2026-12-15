@@ -61,6 +61,7 @@ func initApp() *appContext {
 
 	routers.InstallScript = installRunnerScript
 	routers.APIVersion = Version
+	routers.ContainerRecordsChanged = containerNameCache.InvalidateAll
 
 	env.ValidateSecurityDefaults()
 	routers.WarnIfComposeDirReadOnly(context.Background())

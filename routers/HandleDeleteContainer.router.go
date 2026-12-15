@@ -40,6 +40,7 @@ func (h *ContainerActionHandler) HandleDeleteContainer(w http.ResponseWriter, r 
 		responder.QueryError(w, err, "failed to delete container")
 		return
 	}
+	containerRecordsChanged()
 
 	logAudit(r, "delete", "container", intPtr(id), strPtr(container.Name))
 	responder.New(w, nil, "container deleted")

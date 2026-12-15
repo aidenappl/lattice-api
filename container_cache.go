@@ -24,6 +24,10 @@ type containerCache struct {
 	// unmanaged remembers names confirmed absent, for LookupForLog only.
 	unmanaged map[string]time.Time
 	fetch     func(name string) (*structs.Container, error)
+	// generation is bumped by every invalidation. A lookup that read the DB
+	// before an invalidation must not store what it read afterwards: that row
+	// may be the one the invalidation was about (APL-671).
+	generation uint64
 }
 
 type cacheEntry struct {
@@ -63,6 +67,7 @@ func (c *containerCache) GetContainerByName(name string) (*structs.Container, er
 		c.mu.RUnlock()
 		return entry.container, nil
 	}
+	gen := c.generation
 	c.mu.RUnlock()
 
 	container, err := c.fetch(name)
@@ -71,8 +76,10 @@ func (c *containerCache) GetContainerByName(name string) (*structs.Container, er
 	}
 
 	c.mu.Lock()
-	c.entries[name] = cacheEntry{container: container, cachedAt: time.Now()}
-	delete(c.unmanaged, name)
+	if c.generation == gen {
+		c.entries[name] = cacheEntry{container: container, cachedAt: time.Now()}
+		delete(c.unmanaged, name)
+	}
 	c.mu.Unlock()
 
 	return container, nil
@@ -85,6 +92,7 @@ func (c *containerCache) GetContainerByName(name string) (*structs.Container, er
 func (c *containerCache) LookupForLog(name string) (*structs.Container, error) {
 	c.mu.RLock()
 	seen, ok := c.unmanaged[name]
+	gen := c.generation
 	c.mu.RUnlock()
 	if ok && time.Since(seen) < unmanagedTTL {
 		return nil, errUnmanagedContainer
@@ -93,7 +101,9 @@ func (c *containerCache) LookupForLog(name string) (*structs.Container, error) {
 	container, err := c.GetContainerByName(name)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.mu.Lock()
-		c.unmanaged[name] = time.Now()
+		if c.generation == gen {
+			c.unmanaged[name] = time.Now()
+		}
 		c.mu.Unlock()
 	}
 	return container, err
@@ -104,6 +114,7 @@ func (c *containerCache) Invalidate(name string) {
 	c.mu.Lock()
 	delete(c.entries, name)
 	delete(c.unmanaged, name)
+	c.generation++
 	c.mu.Unlock()
 }
 
@@ -112,6 +123,7 @@ func (c *containerCache) InvalidateAll() {
 	c.mu.Lock()
 	c.entries = make(map[string]cacheEntry)
 	c.unmanaged = make(map[string]time.Time)
+	c.generation++
 	c.mu.Unlock()
 }
 

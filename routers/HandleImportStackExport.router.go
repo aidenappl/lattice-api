@@ -180,6 +180,7 @@ func HandleImportStackExport(w http.ResponseWriter, r *http.Request) {
 		responder.SendError(w, http.StatusInternalServerError, "failed to commit transaction", err)
 		return
 	}
+	containerRecordsChanged()
 
 	logAudit(r, "import", "stack", intPtr(stack.ID), strPtr(body.Stack.Name))
 	responder.NewCreated(w, stackForUser(r, stack), "stack imported")

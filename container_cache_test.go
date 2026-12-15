@@ -165,3 +165,73 @@ func TestEvictExpiredPrunesUnmanaged(t *testing.T) {
 		t.Error("live unmanaged entry was pruned")
 	}
 }
+
+// APL-671: a compose update soft-deletes a stack's container records and
+// inserts new ones under the same names. Until the cache is invalidated it
+// keeps resolving the name to the retired record, so log lines, lifecycle
+// events and status writes for the new container land on the dead row.
+func TestInvalidateAllServesReplacedRecord(t *testing.T) {
+	c, f := newFakeCache()
+	f.byName["ledger-api"] = &structs.Container{ID: 905, Name: "ledger-api"}
+
+	if got, err := c.LookupForLog("ledger-api"); err != nil || got.ID != 905 {
+		t.Fatalf("before the update: got %v, %v; want 905", got, err)
+	}
+
+	// PUT /stacks/{id}/compose: 905 retired, 907 created.
+	f.byName["ledger-api"] = &structs.Container{ID: 907, Name: "ledger-api"}
+	if got, _ := c.LookupForLog("ledger-api"); got.ID != 905 {
+		t.Fatalf("precondition: without invalidation the cache should still serve 905, got %d", got.ID)
+	}
+
+	c.InvalidateAll() // routers.ContainerRecordsChanged
+	for _, lookup := range []func(string) (*structs.Container, error){c.LookupForLog, c.GetContainerByName} {
+		if got, err := lookup("ledger-api"); err != nil || got.ID != 907 {
+			t.Fatalf("after invalidation: got %v, %v; want the new record 907", got, err)
+		}
+	}
+}
+
+// A name that was unmanaged until a compose import created it must resolve as
+// soon as the import commits, not after unmanagedTTL.
+func TestInvalidateAllForgetsUnmanagedNames(t *testing.T) {
+	c, f := newFakeCache()
+	_, _ = c.LookupForLog("new-svc")
+	if _, err := c.LookupForLog("new-svc"); !errors.Is(err, errUnmanagedContainer) {
+		t.Fatalf("precondition: got %v, want errUnmanagedContainer", err)
+	}
+	f.byName["new-svc"] = &structs.Container{ID: 42, Name: "new-svc"}
+	c.InvalidateAll()
+	if got, err := c.LookupForLog("new-svc"); err != nil || got.ID != 42 {
+		t.Fatalf("after invalidation: got %v, %v; want 42", got, err)
+	}
+}
+
+// A lookup whose DB read raced an invalidation must not cache what it read:
+// that row may be the very record the invalidation retired.
+func TestFetchRacingInvalidationIsNotCached(t *testing.T) {
+	var c *containerCache
+	record := &structs.Container{ID: 905, Name: "ledger-api"}
+	calls := 0
+	c = newContainerCache(func(name string) (*structs.Container, error) {
+		calls++
+		read := record
+		if calls == 1 {
+			// The compose update commits and invalidates while this read is
+			// in flight; the read already returned the retired row.
+			record = &structs.Container{ID: 907, Name: "ledger-api"}
+			c.InvalidateAll()
+		}
+		return read, nil
+	})
+
+	if got, _ := c.GetContainerByName("ledger-api"); got.ID != 905 {
+		t.Fatalf("first read returns what the DB said at the time, got %d", got.ID)
+	}
+	if got, _ := c.GetContainerByName("ledger-api"); got.ID != 907 {
+		t.Fatalf("second read: got %d, want 907 (the racing 905 must not have been cached)", got.ID)
+	}
+	if calls != 2 {
+		t.Fatalf("fetch called %d times, want 2", calls)
+	}
+}
