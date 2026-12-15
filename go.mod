@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/Masterminds/squirrel v1.5.4
-	github.com/aidenappl/go-monitor v0.0.9
+	github.com/aidenappl/go-monitor v0.0.11
 	github.com/go-sql-driver/mysql v1.9.3
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/uuid v1.6.0
