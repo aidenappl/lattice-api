@@ -279,6 +279,7 @@ func HandleUpdateCompose(w http.ResponseWriter, r *http.Request) {
 		responder.SendError(w, http.StatusInternalServerError, "failed to commit transaction", err)
 		return
 	}
+	containerRecordsChanged()
 
 	// Diff old vs new containers by name to identify what changed
 	newContainers, _ := query.ListContainersByStack(db.DB, stack.ID)

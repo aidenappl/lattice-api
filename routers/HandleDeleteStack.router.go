@@ -65,6 +65,7 @@ func (h *ContainerActionHandler) HandleDeleteStack(w http.ResponseWriter, r *htt
 		responder.SendError(w, http.StatusInternalServerError, "failed to commit delete", err)
 		return
 	}
+	containerRecordsChanged()
 
 	logAudit(r, "delete", "stack", intPtr(id), strPtr(stack.Name))
 	responder.New(w, nil, "stack deleted")

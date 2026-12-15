@@ -297,6 +297,7 @@ func HandleImportCompose(w http.ResponseWriter, r *http.Request) {
 		responder.SendError(w, http.StatusInternalServerError, "failed to commit transaction", err)
 		return
 	}
+	containerRecordsChanged()
 
 	// Re-fetch stack to return (outside transaction, it's committed now)
 	stack, err = query.GetStackByID(db.DB, stack.ID)

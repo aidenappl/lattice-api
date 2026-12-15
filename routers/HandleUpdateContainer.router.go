@@ -100,6 +100,7 @@ func HandleUpdateContainer(w http.ResponseWriter, r *http.Request) {
 		responder.QueryError(w, err, "failed to update container")
 		return
 	}
+	containerRecordsChanged()
 
 	logAudit(r, "update", "container", intPtr(id), nil)
 	responder.New(w, container, "container updated")

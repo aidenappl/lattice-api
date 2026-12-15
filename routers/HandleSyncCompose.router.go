@@ -209,5 +209,6 @@ func HandleSyncCompose(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logAudit(r, "sync_compose", "stack", intPtr(stackID), nil)
+	containerRecordsChanged()
 	responder.New(w, results, "compose sync complete")
 }

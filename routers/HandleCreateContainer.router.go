@@ -105,6 +105,7 @@ func HandleCreateContainer(w http.ResponseWriter, r *http.Request) {
 		responder.QueryError(w, err, "failed to create container")
 		return
 	}
+	containerRecordsChanged()
 
 	logAudit(r, "create", "container", intPtr(container.ID), strPtr(container.Name))
 	responder.NewCreated(w, container, "container created")
