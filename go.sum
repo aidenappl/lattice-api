@@ -4,8 +4,8 @@ github.com/Masterminds/squirrel v1.5.4 h1:uUcX/aBc8O7Fg9kaISIUsHXdKuqehiXAMQTYX8
 github.com/Masterminds/squirrel v1.5.4/go.mod h1:NNaOrjSoIDfDA40n7sr2tPNZRfjzjA400rg+riTZj10=
 github.com/aidenappl/go-forta v1.13.1 h1:OpN8ipL4SweyMbztK8tE+9GCmbL4JU5q8z4EOTV5XmE=
 github.com/aidenappl/go-forta v1.13.1/go.mod h1:Tgt0RDZtznZ8oXbN9QVGHYgk0RR1nGgrMJ3YcPI8hdI=
-github.com/aidenappl/go-monitor v0.0.9 h1:G1ESuE+nZspo3apg3UztFE+/OFfPiGNXMFnWfpvYlBw=
-github.com/aidenappl/go-monitor v0.0.9/go.mod h1:LZaET0uz5/Z3b2e1BFb3kRYBa/EazDtN9MYXOtisHRI=
+github.com/aidenappl/go-monitor v0.0.11 h1:9OCMSbm2fIcCgNx9HR9REp7ve21TZta0FYfAUDvsSsE=
+github.com/aidenappl/go-monitor v0.0.11/go.mod h1:ygZHBYmmFbD9RZ8yEnul7t+1X2N8tW06vy6+nFBbbXk=
 github.com/aidenappl/go-oidc-session v0.1.2 h1:ZgTWSALwYWfCYrwMcY57HaiM+HC2ttg/w+Yl45Pke9Y=
 github.com/aidenappl/go-oidc-session v0.1.2/go.mod h1:FLpgL2KLmSbRs1RnfFa4YKpdyN8Oia72ZtHLVHwOtFI=
 github.com/coreos/go-oidc/v3 v3.20.0 h1:EtE0WIBHk03N+DqGkY4+UONzzZHk7amKt6IyNd7OsZE=
