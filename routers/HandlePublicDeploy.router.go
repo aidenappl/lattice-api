@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/aidenappl/lattice-api/db"
 	"github.com/aidenappl/lattice-api/logger"
@@ -16,17 +17,64 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Request) {
+// deployTokenFrom authenticates the {token} path variable: an active deploy
+// token, or it answers 401 and returns nil.
+func deployTokenFrom(w http.ResponseWriter, r *http.Request) *structs.DeployToken {
 	token := mux.Vars(r)["token"]
 	if token == "" {
 		responder.SendError(w, http.StatusUnauthorized, "missing deploy token")
-		return
+		return nil
 	}
-
-	hash := tools.HashToken(token)
-	dt, err := query.GetDeployTokenByHash(db.DB, hash)
+	dt, err := query.GetDeployTokenByHash(db.DB, tools.HashToken(token))
 	if err != nil || dt == nil || !dt.Active {
 		responder.SendError(w, http.StatusUnauthorized, "invalid deploy token")
+		return nil
+	}
+	return dt
+}
+
+// selectContainers narrows a stack's containers to the comma-separated
+// names in param, in that order (APL-961: ?containers=geo-api-1,geo-api-2
+// rolls those two, one at a time, and leaves the rest alone). An empty param
+// keeps them all. A name not in the stack, or one named twice, is an error.
+func selectContainers(all []structs.Container, param string) ([]structs.Container, error) {
+	if strings.TrimSpace(param) == "" {
+		return all, nil
+	}
+	byName := make(map[string]structs.Container, len(all))
+	for _, c := range all {
+		byName[c.Name] = c
+	}
+	var out []structs.Container
+	seen := map[string]bool{}
+	for _, name := range strings.Split(param, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		c, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("container %q is not in this stack", name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("container %q is named twice", name)
+		}
+		seen[name] = true
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("containers names no container")
+	}
+	return out, nil
+}
+
+// HandlePublicDeploy deploys the token's stack: every container, or the
+// ?containers= subset (in that order), as a recorded deployment on the
+// stack's strategy; or recreates one ?container= by name (unrecorded).
+// POST /api/deploy/{token}
+func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Request) {
+	dt := deployTokenFrom(w, r)
+	if dt == nil {
 		return
 	}
 
@@ -67,9 +115,30 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 	// If ?container=name is specified, only recreate that single container
 	// instead of doing a full stack deployment.
 	if containerName := r.URL.Query().Get("container"); containerName != "" {
+		if r.URL.Query().Get("containers") != "" {
+			responder.SendError(w, http.StatusBadRequest, "pass container or containers, not both")
+			return
+		}
 		h.handleSingleContainerDeploy(w, r, stack, containerName, dt)
 		return
 	}
+
+	// Check the ?containers= subset before claiming the stack, so a typo
+	// answers 400 and leaves it alone.
+	all, err := query.ListContainersByStack(db.DB, stack.ID)
+	if err == nil && all == nil {
+		err = fmt.Errorf("no container list for stack %d", stack.ID)
+	}
+	if err != nil {
+		responder.QueryError(w, err, "failed to list containers")
+		return
+	}
+	selected, selErr := selectContainers(*all, r.URL.Query().Get("containers"))
+	if selErr != nil {
+		responder.SendError(w, http.StatusBadRequest, selErr.Error())
+		return
+	}
+	containers := &selected
 
 	// Atomically claim the stack for deployment — prevents the check-then-set
 	// TOCTOU race where two concurrent token deploys both pass a status check
@@ -109,13 +178,6 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-	}
-
-	// Fetch containers for this stack
-	containers, err := query.ListContainersByStack(db.DB, stack.ID)
-	if err != nil {
-		responder.QueryError(w, err, "failed to list containers")
-		return
 	}
 
 	// Global env vars as the base layer, the stack's own on top (stack wins).

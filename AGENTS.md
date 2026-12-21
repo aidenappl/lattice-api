@@ -1146,7 +1146,8 @@ Built directly from the registrations in `main.go`. `[E]` = wrapped in `RequireE
 | GET | `/admin/health` | `HandleAdminGetHealth` — any signed-in approved user; `{status, db, telemetry, telemetry_delivery, control_plane_disk}`: go-monitor `Stats()`, the delivery watchdog, and `hostdisk`'s fresh samples (`[{label, path, total_mb, free_mb, free_pct, low, sampled_at, error?}]`). `status` is `degraded` when any sample is `low` |
 | GET | `/version` | inline — `{"version": Version}` |
 | GET | `/install/runner` | `HandleInstallRunner` (embedded script) |
-| POST | `/api/deploy/{token}` | `DeployHandler.HandlePublicDeploy` (deploy-token auth; `?container=` for single-container, `?commit=` for audit) |
+| POST | `/api/deploy/{token}` | `DeployHandler.HandlePublicDeploy` (deploy-token auth; `?container=` for single-container, `?containers=a,b` for a recorded subset deployment, `?commit=` for audit) |
+| GET | `/api/deploy/{token}/deployments/{id}` | `HandlePublicDeploymentStatus` (deploy-token auth; `{id, stack_id, status, strategy, started_at, completed_at}` of one of the token's stack's deployments, 404 for any other; for CI to wait on a deploy, APL-961) |
 | POST | `/api/automations/{token}` | `AutomationHandler.HandleAutomationWebhook` (automation-token auth; synchronous; `200` succeeded/disabled · `401` · `409` skipped · `424` failed; `?commit=` recorded on the run) |
 
 **Auth**
@@ -1219,8 +1220,23 @@ them through the API.
 | GET / POST | `/stacks/{id}/deploy-tokens` | `HandleListDeployTokens` / `HandleCreateDeployToken` `[A]` |
 | DELETE | `/deploy-tokens/{id}` | `HandleDeleteDeployToken` `[A]` |
 
+**Deploy-token modes (APL-961).** `POST /api/deploy/{token}` has three:
+- **No parameter:** every container of the stack, as one recorded deployment on the stack's
+  strategy (rolling: one container at a time behind a health probe, lattice-runner
+  `deploy/rolling.go`). The response is the deployment (`201`, with its `id`).
+- **`?containers=a,b`:** the same recorded deployment, of only those containers, in that order
+  (`selectContainers`). A name not in the stack, or one named twice, is `400` before the stack is
+  claimed. geo-api uses it to roll its two replicas and leave its data updater alone mid-build.
+- **`?container=a`:** recreates one container and answers at once. No deployment record, no
+  health wait: there is no completion signal from the runner for a recreate, so a record would sit
+  at `deploying`. Prefer `?containers=a` when CI must know the result. Passing both is `400`.
+
+CI waits on a recorded deployment with `GET /api/deploy/{token}/deployments/{id}` until `status`
+is `deployed` (or fails on `failed` / `rolled_back`). Both share the deploy-token rate limit (1
+rps, burst 5 per IP): poll every few seconds, not faster.
+
 **A stopped stack stays stopped (APL-677).** `stop-all` sets `stacks.stopped` (migration 029) and
-`start-all` clears it. While it is set, `POST /api/deploy/{token}` (full stack or `?container=`)
+`start-all` clears it. While it is set, `POST /api/deploy/{token}` (full stack, `?containers=` or `?container=`)
 answers 409 instead of recreating, so a merge in the stack's repo cannot start a stack an operator
 stopped. A container's own status cannot carry this: the runner reports every exited container,
 crashed or stopped, as `stopped`. The flag is read and written only by
