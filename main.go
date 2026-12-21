@@ -89,6 +89,7 @@ func main() {
 
 	// CI/CD deploy (public, token-authenticated)
 	r.HandleFunc("/api/deploy/{token}", app.deployHandler.HandlePublicDeploy).Methods(http.MethodPost)
+	r.HandleFunc("/api/deploy/{token}/deployments/{id:[0-9]+}", routers.HandlePublicDeploymentStatus).Methods(http.MethodGet)
 
 	// Automation webhook (public, token-authenticated). Beside /api/deploy on
 	// purpose: same credential model, same CSRF exemption, same rate limit —
