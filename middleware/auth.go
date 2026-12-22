@@ -175,6 +175,16 @@ func RequireSessionAdmin(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
+// IsSessionAuth reports whether a person's own sign-in (local JWT or SSO
+// session) authenticated the request, not an API token.
+func IsSessionAuth(ctx context.Context) bool {
+	switch GetAuthMethodFromContext(ctx) {
+	case AuthMethodJWTHeader, AuthMethodJWTCookie, AuthMethodSSO:
+		return true
+	}
+	return false
+}
+
 // RequireSessionEditor is RequireSessionAdmin for editor-level actions:
 // editor or admin, signed in by browser session, never an API token
 // (403 error_code 4031). APL-929: silencing a host's alerts is for people.

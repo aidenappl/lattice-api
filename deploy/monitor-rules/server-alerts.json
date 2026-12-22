@@ -1,5 +1,5 @@
 {
-  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline starts disabled: enable each once every server reports the data it needs. query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
+  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline starts disabled: enable each once every server reports the data it needs. Exception: vm.circuit_open (APL-929) is emitted by lattice-api as service lattice-api, at most hourly, and starts enabled. query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
   "rules": [
     {
       "name": "lattice-host: Server offline",
@@ -990,6 +990,36 @@
         "887626ec-a696-4fe1-9ce0-699d3238db54"
       ],
       "enabled": false
+    },
+    {
+      "name": "lattice-api: Agent VM creates paused (circuit open)",
+      "event": "vm.circuit_open",
+      "description": "Two VMs created by API tokens failed before their runner joined within an hour, so lattice-api paused every agent VM plan/create/retry until the older failure is an hour old (data.until, data.failures). Check the failed VMs' console tails and steps at https://lattice.appleby.cloud/servers (GET /admin/vms?status=failed), then the golden image, the seed and the host's vm_create journal. Agents resume on their own once the window passes; the global switch is PUT /admin/settings/vm-agent-provisioning (session admin). Emitted by lattice-api (service lattice-api) at most hourly while open (APL-929).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "vm.circuit_open"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 3900,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
     }
   ]
 }

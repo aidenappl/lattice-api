@@ -445,11 +445,27 @@ func TestRuleCatalogue(t *testing.T) {
 	}
 	seen := map[string][]string{}
 	names := map[string]bool{}
+	apiEventRules := map[string]string{"vm.circuit_open": P2}
+	apiSeen := map[string]int{}
 	for _, r := range doc.Rules {
 		if names[r.Name] {
 			t.Errorf("duplicate rule name %q", r.Name)
 		}
 		names[r.Name] = true
+		// Rules for events lattice-api emits itself (service lattice-api), not
+		// the server evaluator: APL-929's agent circuit breaker.
+		if want, ok := apiEventRules[r.Event]; ok {
+			apiSeen[r.Event]++
+			filters := map[string]string{}
+			for _, f := range r.QueryFilters {
+				filters[f.Field] = f.Value
+			}
+			if filters["service"] != "lattice-api" || filters["name"] != r.Event || r.Priority != want || !r.Enabled ||
+				r.CooldownSeconds <= 0 || !strings.Contains(r.Description, "https://lattice.appleby.cloud/") {
+				t.Errorf("%q: api event rule must filter service lattice-api and its name, be %s, enabled, with cooldown and link", r.Name, want)
+			}
+			continue
+		}
 		if !slices.Contains(ConditionEvents, r.Event) {
 			t.Errorf("rule %q is for %q, which the evaluator never emits", r.Name, r.Event)
 		}
@@ -486,6 +502,11 @@ func TestRuleCatalogue(t *testing.T) {
 		}
 		if r.CooldownSeconds <= 0 {
 			t.Errorf("%q: no cooldown", r.Name)
+		}
+	}
+	for ev := range apiEventRules {
+		if apiSeen[ev] != 1 {
+			t.Errorf("%s: %d rules, want exactly 1", ev, apiSeen[ev])
 		}
 	}
 	for _, ev := range ConditionEvents {

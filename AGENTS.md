@@ -500,6 +500,14 @@ token it cannot verify.
    resource scopes reaches nothing outside them. The agent guard (*Agent controls* below)
    re-checks the scope.
 
+   **No self-escalation through minting.** `POST /admin/api-tokens` stays `RequireEditor` for
+   plain `read`/`write`/`admin`/unrestricted tokens (lattice-mcp's `lattice_create_api_token`
+   uses it with a token), but a token carrying **any** `servers:*` or `vms:*` scope can only be
+   minted by an **admin signed in by browser session** (`apiTokenMintAllowed`; otherwise `403`,
+   `error_code 4031`), so no API token, of any scope, can mint itself VM access. Scopes of an
+   existing token cannot be changed (there is no route for it); if one is ever added, gate it the
+   same way.
+
    **Session-only routes.** `RequireSessionAdmin` / `RequireSessionEditor` accept the role only
    when a person signed in (local JWT or SSO session), never an API token (`403`, `error_code
    4031`). Session admin: server enrolment and settings, agent VM provisioning switches, token VM
@@ -884,7 +892,8 @@ host safety.
   (`vm_agent_attempts`, purged after a day).
 - **Circuit breaker:** 2 token-created VMs failing before they joined (`vms.failed_at`) within an
   hour pause every agent plan/create/retry until the older failure is an hour old. Event
-  `vm.circuit_open` (`priority: P2`, at most hourly); the state shows in
+  `vm.circuit_open` (`priority: P2`, at most hourly; service `lattice-api`), with an enabled P2
+  rule in `deploy/monitor-rules/server-alerts.json` (65-minute window); the state shows in
   `GET /admin/settings/vm-agent-provisioning`.
 - **Audit:** every VM write and every refusal writes `audit_log` (`resource_type: vm`, action
   `denied` for refusals) with details `{result, api_token_id, agent_session, reason, ref, plan_id,
@@ -1469,7 +1478,7 @@ Built directly from the registrations in `main.go`. `[E]` = wrapped in `RequireE
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET / POST | `/api-tokens` | `HandleListApiTokens` / `HandleCreateApiToken` `[E]` |
+| GET / POST | `/api-tokens` | `HandleListApiTokens` / `HandleCreateApiToken` `[E]`; a `servers:*`/`vms:*` scope needs a session admin (4031) |
 | DELETE | `/api-tokens/{id}` | `HandleDeleteApiToken` `[E]` |
 | GET | `/networks` | `HandleListAllNetworks` |
 | DELETE | `/networks/{id}` | `HandleDeleteNetworkByID` `[E]` |
