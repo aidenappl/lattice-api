@@ -71,6 +71,9 @@ type ServerHandler struct {
 	// Agg folds host_metrics into stored 1-minute rows (APL-925); nil keeps
 	// metrics in memory only.
 	Agg *MetricsAggregator
+	// VMs applies host_job_status reports for VM jobs (APL-930); nil only
+	// logs them.
+	VMs *VMService
 }
 
 func serverIDVar(w http.ResponseWriter, r *http.Request) (int, bool) {

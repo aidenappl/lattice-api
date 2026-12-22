@@ -22,6 +22,7 @@ import (
 const (
 	UserContextKey       contextKey = "user"
 	AuthMethodContextKey contextKey = "auth_method"
+	APITokenIDContextKey contextKey = "api_token_id"
 	latticeTokenName                = "lattice-access-token"
 )
 
@@ -111,6 +112,7 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 					responder.SendError(w, http.StatusForbidden, "api token scope does not permit this operation")
 					return
 				}
+				r = r.WithContext(context.WithValue(r.Context(), APITokenIDContextKey, apiToken.ID))
 				next.ServeHTTP(w, withUser(w, withAuthMethod(r, AuthMethodAPIToken), user))
 				return
 			}
@@ -118,6 +120,13 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 
 		responder.SendError(w, http.StatusUnauthorized, "authentication required")
 	})
+}
+
+// GetAPITokenIDFromContext returns the id of the API token that authenticated
+// the request, when one did (APL-930 records it as a VM's creator).
+func GetAPITokenIDFromContext(ctx context.Context) (int, bool) {
+	id, ok := ctx.Value(APITokenIDContextKey).(int)
+	return id, ok
 }
 
 // RejectPending blocks users with role "pending" from accessing protected routes.

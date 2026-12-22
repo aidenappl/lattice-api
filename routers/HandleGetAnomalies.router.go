@@ -15,6 +15,9 @@ func HandleGetAnomalies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	anomalies := HealthScanner.GetAnomalies()
+	if VMs != nil {
+		anomalies = append(anomalies, VMs.Anomalies()...)
+	}
 	if anomalies == nil {
 		anomalies = []healthscan.Anomaly{}
 	}

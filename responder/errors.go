@@ -15,6 +15,9 @@ type ErrorResponse struct {
 	Error        any    `json:"error"`
 	ErrorMessage string `json:"error_message"`
 	ErrorCode    int    `json:"error_code"`
+	// Data carries structured detail for a 4xx the client acts on (e.g. the
+	// stacks blocking a VM's destroy). Omitted when nil.
+	Data any `json:"data,omitempty"`
 }
 
 // failureRecorder is implemented by the logging middleware's response writer.
@@ -172,4 +175,17 @@ func SendUpstreamError(w http.ResponseWriter, status int, errMessage string, err
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(errResp)
+}
+
+// SendErrorWithData is SendErrorWithCode for a 4xx whose body also carries
+// structured detail in data.
+func SendErrorWithData(w http.ResponseWriter, status int, errMessage string, code int, data any) {
+	errResp := ErrorResponse{ErrorMessage: strings.ToLower(errMessage), ErrorCode: code, Data: data}
+	recorded := recordFailure(w, errResp.ErrorMessage, errResp.ErrorCode, nil, false)
+	logFailure(recorded, status, errResp.ErrorMessage, errResp.ErrorCode, nil, false)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(errResp); err != nil {
+		logger.Debug("http", "response write failed", logger.F{"status": status, "error": err})
+	}
 }

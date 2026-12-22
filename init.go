@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/aidenappl/lattice-api/automations"
 	"github.com/aidenappl/lattice-api/bootstrap"
@@ -24,6 +25,7 @@ import (
 	"github.com/aidenappl/lattice-api/socket"
 	"github.com/aidenappl/lattice-api/sso"
 	"github.com/aidenappl/lattice-api/telemetry"
+	"github.com/aidenappl/lattice-api/unifi"
 	"github.com/aidenappl/lattice-api/versions"
 	"github.com/aidenappl/lattice-api/watcher"
 )
@@ -188,6 +190,18 @@ func initApp() *appContext {
 	(&routers.ServerAlertLoop{Handler: serverHandler, Sink: &routers.MonitorSink{
 		URL: env.MonitorIngestURL, APIKey: env.MonitorAPIKey, Env: env.MonitorEnv,
 	}}).Start(context.Background())
+	// APL-930: VM provisioning on servers with hyperv writable. Inert until
+	// someone plans a VM.
+	unifiClient, uerr := unifi.New(env.UnifiURL, env.UnifiAPIKey, env.UnifiSite, env.UnifiIPRange)
+	if uerr != nil {
+		logger.Error("vm", "UniFi disabled: bad configuration", logger.F{"error": uerr})
+		unifiClient = nil
+	}
+	vmService := &routers.VMService{HostHub: hostHub, AdminHub: adminHub, Unifi: unifiClient,
+		OrchestratorURL: env.VMOrchestratorURL, SSHKeys: splitKeys(env.VMSSHAuthorizedKeys)}
+	serverHandler.VMs = vmService
+	routers.VMs = vmService
+	vmService.Run(context.Background())
 	hostHandler := socket.NewHostHandler(hostHub)
 	hostHandler.AuthFunc = middleware.HostTokenAuth
 	hostHandler.ClientIP = middleware.ClientIP
@@ -287,4 +301,15 @@ func runMigrateEncrypt(args []string) {
 		fmt.Println("\nmigrate-encrypt complete — secrets encrypted at rest.")
 	}
 	os.Exit(0)
+}
+
+// splitKeys splits VM_SSH_AUTHORIZED_KEYS on newlines or commas.
+func splitKeys(v string) []string {
+	var out []string
+	for _, k := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == ',' }) {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
 }
