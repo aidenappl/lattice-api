@@ -36,6 +36,7 @@ const (
 	MsgVMResize       = "vm_resize"
 	MsgVMDelete       = "vm_delete"
 	MsgVMConsole      = "vm_console"
+	MsgVMSeedDetach   = "vm_seed_detach"
 	MsgUpdatesInstall = "updates_install"
 	MsgLicenceRearm   = "licence_rearm"
 	MsgHostReboot     = "host_reboot"
@@ -289,6 +290,95 @@ type HostJobStatus struct {
 type HostRefresh struct {
 	What string `json:"what"`
 }
+
+// ---- Hyper-V write commands (APL-930). Mirrors lattice-host protocol/:
+// sent only to hosts with "hyperv" in writable_modules; the host touches only
+// VMs whose Notes carry "lattice-vm:<lattice_vm_id>". Every command reports
+// host_job_status (running per step, then succeeded or failed) echoing job_id.
+
+// VMCreate is vm_create. Idempotent on LatticeVMID on the host.
+type VMCreate struct {
+	JobID         string `json:"job_id"`
+	LatticeVMID   int64  `json:"lattice_vm_id"`
+	Name          string `json:"name"`
+	VCPUs         int    `json:"vcpus"`
+	RAMMB         int64  `json:"ram_mb"`
+	DiskGB        int64  `json:"disk_gb"`
+	Image         string `json:"image"`
+	VSwitch       string `json:"vswitch"`
+	MAC           string `json:"mac"`
+	VLANID        *int   `json:"vlan_id,omitempty"`
+	StoragePath   string `json:"storage_path,omitempty"`
+	Seed          VMSeed `json:"seed"`
+	KeepOnFailure *bool  `json:"keep_on_failure,omitempty"`
+	StartDelayS   int    `json:"start_delay_s,omitempty"`
+}
+
+// VMSeed is the NoCloud data. user_data carries the worker token: never log
+// or store it.
+type VMSeed struct {
+	UserData      string `json:"user_data"`
+	MetaData      string `json:"meta_data"`
+	NetworkConfig string `json:"network_config,omitempty"`
+}
+
+// VMRef is vm_start, vm_delete and vm_seed_detach.
+type VMRef struct {
+	JobID       string `json:"job_id"`
+	LatticeVMID int64  `json:"lattice_vm_id"`
+}
+
+type VMStop struct {
+	JobID       string `json:"job_id"`
+	LatticeVMID int64  `json:"lattice_vm_id"`
+	TimeoutS    int    `json:"timeout_s,omitempty"`
+	Force       bool   `json:"force,omitempty"`
+}
+
+type VMResize struct {
+	JobID       string `json:"job_id"`
+	LatticeVMID int64  `json:"lattice_vm_id"`
+	VCPUs       *int   `json:"vcpus,omitempty"`
+	RAMMB       *int64 `json:"ram_mb,omitempty"`
+	DiskGB      *int64 `json:"disk_gb,omitempty"`
+	TimeoutS    int    `json:"timeout_s,omitempty"`
+}
+
+// VMConsole is vm_console; the answer is a succeeded host_job_status with
+// detail {lines, truncated}.
+type VMConsole struct {
+	JobID       string `json:"job_id"`
+	LatticeVMID int64  `json:"lattice_vm_id"`
+	Lines       int    `json:"lines,omitempty"`
+}
+
+// VMCreateResult is vm_create's succeeded detail.
+type VMCreateResult struct {
+	HVID    string `json:"hv_id"`
+	VMName  string `json:"vm_name"`
+	MAC     string `json:"mac"`
+	VHDPath string `json:"vhd_path"`
+	Dir     string `json:"dir"`
+}
+
+// VMConsoleResult is vm_console's succeeded detail.
+type VMConsoleResult struct {
+	Lines     []string `json:"lines"`
+	Truncated bool     `json:"truncated"`
+}
+
+// vm_create steps, in order.
+var VMCreateSteps = []string{"clone_image", "resize_disk", "seed_iso", "new_vm", "configure", "start"}
+
+// host_job_status errors for VM commands, besides module_not_writable.
+const (
+	VMErrBadRequest = "bad_request"
+	VMErrNotManaged = "vm_not_managed"
+	VMErrNotFound   = "vm_not_found"
+	VMErrNoImage    = "image_not_found"
+	VMErrStepFailed = "step_failed"
+	VMErrBusy       = "vm_busy"
+)
 
 // DecodeHostPayload decodes msg's payload into v (a pointer to one of the
 // payload structs above). It reads the raw frame, so json.RawMessage fields
