@@ -1296,6 +1296,10 @@ them through the API.
 - **`?containers=a,b`:** the same recorded deployment, of only those containers, in that order
   (`selectContainers`). A name not in the stack, or one named twice, is `400` before the stack is
   claimed. geo-api uses it to roll its two replicas and leave its data updater alone mid-build.
+  The payload carries `targeted: true` (`targetedDeploy`), like the admin deploy's `container_ids`.
+  **Without it the runner removes every stack container not in the spec as stale**
+  (`cleanupStaleContainers`): v1.10.0 shipped without it, and on 2026-12-22 geo-api's subset
+  deployments deleted its replicas and both Photon slots (APL-961).
 - **`?container=a`:** recreates one container and answers at once. No deployment record, no
   health wait: there is no completion signal from the runner for a recreate, so a record would sit
   at `deploying`. Prefer `?containers=a` when CI must know the result. Passing both is `400`.
