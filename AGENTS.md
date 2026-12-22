@@ -36,7 +36,9 @@ rows in this database.
   `automation_runs` (both from `db/migrations/017_automations.sql`), the Servers tables `servers`,
   `host_tokens`, `host_join_tokens`, `server_inventory`, `server_health_checks`, `server_updates`,
   `server_update_status`, `server_capacity`, `server_vms_observed` (and `workers.server_id`, all from
-  `db/migrations/030_servers.sql`, see *Servers* below), and the log/metric tables.
+  `db/migrations/030_servers.sql`), `server_metrics`, `server_vm_metrics`, `server_volume_metrics`,
+  `server_alert_snoozes` (and `server_update_status.last_upgrade_at`, from
+  `db/migrations/031_server_metrics.sql`; see *Servers* below), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -136,13 +138,13 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `hostdisk/` | Samples the control-plane host's own free space every minute (APL-121): root fs, `DOCKER_COMPOSE_DIR`, MariaDB's data dir. Feeds `control_plane_low_disk`, `/admin/health`'s `control_plane_disk`, and the `control_plane.low_disk` event. |
 | `watcher/watcher.go` | Polls registries for mutable-tag re-pushes (digest change) → fires `image.updated` / auto-deploy webhooks. |
 | `partitions/` | Day partitions for `container_logs` and `container_metrics` (APL-120): the partitioning DDL (migration 027's Go hook), the drop/create-ahead maintenance plan retention runs, and the boot-time `retention.unpartitioned` check. See *Log table partitions*. |
-| `retention/retention.go` | Hourly batch purge of old log/metric rows per retention window. Also `database_instance_events` (180d) and soft-deleted `database_snapshots` (90d, gated on `active = 0` via `purgeWhere` — a live snapshot row is the only record of where its remote file lives, so purging by age alone would orphan objects on the destination). |
+| `retention/retention.go` | Hourly batch purge of old log/metric rows per retention window, including the server metric tables per resolution (1m 30d, 5m 180d, 1h 2y). Also `database_instance_events` (180d) and soft-deleted `database_snapshots` (90d, gated on `active = 0` via `purgeWhere` — a live snapshot row is the only record of where its remote file lives, so purging by age alone would orphan objects on the destination). |
 | `webhooks/dispatcher.go` | `Fire(event, data)` — async outbound webhooks, optional HMAC-SHA256 signing. `Deliver(ctx, Request)` is the one outbound HTTP path for user/admin-configured URLs (SSRF-safe client, returns status + a 512-byte body snippet); event webhooks and automation `http_request` steps both use it. |
 | `automations/` | The automation executor — the repo's one service layer (see *How code is written here*). `executor.go` (the single run loop, `Fire`/`FireWebhook`/`FireScheduled`/`FailStuckRuns`, run records, budgets), `actions.go` (`kindFor` — THE switch over action types — plus `redeploy_container` and `http_request`), `authorize.go` (the authorisation model, with its reasoning), `store.go` (`Store` interface + `DBStore`, a thin pass-through to `query`). |
 | `cron/cron.go` | The control plane's one 5-field cron evaluator: `Matches`, `PreviousFires`, and `Validate` (same term parser; additionally rejects out-of-range values that would parse and never fire). Moved out of package `main` so automations can validate with it; `cron.go` at the root keeps `cronPreviousFires`/`cronMatches` as wrappers for the existing call sites. |
 | `automation_scheduler.go` | `databaseScheduler.StartAutomations` — schedule-triggered automations on the snapshot scheduler's loop (one scheduler, not two). |
 | `versions/versions.go` | Every 30 min, reads the newest `vX.Y.Z` tag for api/web/runner from GitHub's git smart-HTTP ref advertisement (`<repo>.git/info/refs`, what `git ls-remote` uses) — **not** `api.github.com`, whose 60 unauthenticated calls/hour/IP (shared with the workers) left "latest" blank. In-memory cache; a failed poll keeps the previous value. |
-| `mailer/` | `mailer.go` (SMTP send + HTML template, config from `settings`), `prefs.go` (notification prefs, cooldowns, grace timers, unhealthy thresholds). |
+| `mailer/` | `mailer.go` (provider switch, SMTP send, HTML template, config from `settings`), `courier.go` (Courier send through courier-go), `prefs.go` (notification prefs, cooldowns, grace timers, unhealthy thresholds). See *Alert email*. |
 | `bootstrap/admin.go` | First-run: creates the local admin user from `LATTICE_ADMIN_EMAIL`/`_PASSWORD` if no users exist. |
 | `tools/` | `password.tool.go` (bcrypt cost 12), `token.tool.go` (opaque token gen + SHA-256 hash-at-rest), `validate.go` (name/email/password/YAML-size validators; `ValidateExternalURL` SSRF guard — HTTPS-only, blocks private/reserved/CGNAT IPs, **fails closed** on DNS failure; `NewSafeHTTPClient` pins the dialer to public IPs at connect time to defeat DNS-rebinding). Outbound clients for user/admin-configured URLs (webhooks, registry) use `NewSafeHTTPClient`. |
 | `install/runner.sh` | Embedded (`//go:embed`) worker install script served at `GET /install/runner` — and the script `upgrade_runner` runs on every worker (the runner verifies it against `expected_hash`, which `HandleWorkerActions` computes live from these bytes, so editing it needs no hash update). It writes the runner's systemd unit in two places (upgrade path + fresh install); both depend on Docker via `Wants=` + `After=` + `PartOf=docker.service`, **never `Requires=`** — one failed Docker start job leaves a `Requires=` unit "Dependency failed" and never retried, which stranded trailblaze-prod-worker-1 offline for three days in Sep 2026. The upgrade path also rewrites an existing `Requires=` unit in place. It resolves the release tag with `git ls-remote --tags` (newest `vX.Y.Z`), **never `api.github.com`**: the REST API allows 60 unauthenticated calls/hour per IP, and workers sharing an egress IP got `curl: (22) 403` mid fleet-upgrade (Oct 2026), the upgrade silently doing nothing. Pinned by `routers/install_script_test.go`; must match lattice-runner's `cmd/setup.go` `serviceTemplate`. |
@@ -179,8 +181,10 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
 - **Docker** — only needed for `dev up`, and in production for the Docker-socket-mounted
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
-  `query/container_log_volume_integration_test.go`, `partitions/partitions_integration_test.go`)
-  need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*). There is no
+  `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
+  `query/server_metrics_integration_test.go`, `partitions/partitions_integration_test.go`)
+  need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
+  **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
 
 **Schema:** there is no external migration runner and no `migrations/` SQL files loaded by the
@@ -662,7 +666,7 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 | Direction | Message types |
 |-----------|---------------|
 | **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
-| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
+| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
 | **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker) |
 
 ### Servers and the host protocol (APL-921 / APL-923)
@@ -701,7 +705,7 @@ both together, and tell the other side first). Same envelope as the worker proto
 | Direction | Type | Handling |
 |-----------|------|----------|
 | host → API | `host_registration` | updates `servers` (os, build, ubr, edition, hypervisor, agent_version, capabilities, writable_modules), status online |
-| host → API | `host_metrics` | **memory only** (`ServerLiveSamples`), broadcast as `server_metrics` on admin topic `server:<id>`; persisted by APL-925 |
+| host → API | `host_metrics` | live sample in memory (`ServerLiveSamples`, broadcast as `server_metrics` on admin topic `server:<id>`) **and** folded into 1-minute rows (`MetricsAggregator`, see *Server metrics* below) |
 | host → API | `host_inventory` | stored whole in `server_inventory.data` |
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
@@ -717,6 +721,60 @@ refuses a command for a module not in its `writable_modules` with `host_job_stat
 ⌊logical processors × `cpu_overcommit_ratio`⌋ (default 4); RAM allocatable = total −
 `ram_reserve_mb` (default 6144) − Σ max(startup, assigned) over observed VMs. Free values go
 negative when a host is over budget.
+
+### Server metrics, forecasts and alerts (APL-925)
+
+**Metrics.** `routers/server_metrics_agg.go` folds each 15 s `host_metrics` sample into its server's
+current minute (averages; disk latency also keeps the worst sample). A minute is written by
+`query.InsertMinute` when a sample from a later minute arrives, or by the alert loop's flush once
+the minute has ended (a host that went quiet). A sample timestamp more than 5 min old or 1 min in
+the future is replaced by now; a late sample for an earlier minute is dropped. Three tables, one
+`resolution` column each (`1m`, `5m`, `1h`): `server_metrics` (host), `server_vm_metrics` (per VM,
+by `hv_id`), `server_volume_metrics` (free space per volume). `query.Rollup` folds 1m→5m every 5
+minutes and 5m→1h every hour (`INSERT … SELECT … ON DUPLICATE KEY UPDATE` over the last few
+buckets, so re-runs are idempotent): averages are weighted by `samples`, `*_max` and
+`mem_total_mb` take the max, volume `free_bytes` takes the min. Retention (`retention.go`): 1m 30
+days, 5m 180 days, 1h 2 years. `GET /admin/servers/{id}/metrics?range=` picks the resolution:
+1h/6h → 1m, 24h/7d → 5m, 30d/180d/2y → 1h.
+
+**Forecasts** (`routers/server_forecast.go`, pure): disk full = a least-squares line through used
+bytes over the last 14 days of 1h volume rows (none under 24 h of history, none when not filling);
+RAM = allocatable memory next to 7-day min/avg available and the committed-memory trend; room for
+workers = per `WorkerSizes` (S 2 vCPU/4 GB/40 GB, M 4/8/80, L 8/16/160) the min of free vCPU,
+allocatable memory and, when `vm_storage_path` is set, free space on the volume holding it.
+
+**Alerts.** `ServerAlertLoop` (started in `initApp`) ticks every minute: flush minutes, roll up,
+then `EvaluateServer` per active server and `EvaluateWorkers` for apt reports, drop snoozed
+conditions and send the rest to Monitor. `EvaluateServer` (`routers/server_conditions.go`) is pure
+and table-tested; thresholds are the named constants at the top of that file. A server in
+maintenance (`maintenance_until` in the future) gets nothing; a disconnected server gets only
+`server.offline` (after 2 min), because everything else stored about it is stale. The loop refreshes `last_seen_at` for connected servers every tick and holds `server.offline` back for `OfflineStartupGrace` (3 min) after the API starts, while hosts reconnect. Events go to
+Monitor as **service `lattice-host`** (zone appleby) through `MonitorSink`, a direct NDJSON post to
+`MONITOR_INGEST_URL` with `MONITOR_API_KEY`: the go-monitor SDK is bound to service `lattice-api`, so
+it cannot file them. Each event's data carries `priority`, `message`, `server_id`/`server_name`/
+`hostname` (or `worker_id`/`worker_name`) and the evidence. One event per condition per minute while
+it holds; a failed post is not retried, because the next tick re-emits everything still holding.
+
+**Rules** live in `deploy/monitor-rules/server-alerts.json`, one threshold rule (count ≥ 1, 120 s
+window, so a missed tick does not resolve an alert) per event, plus a P1/P2 or P2/P3 pair filtered
+on `data.priority` for `server.licence.expiring`, `server.hardware.whea` and `server.disk.wear`.
+`TestRuleCatalogue` fails if an event has no rule, a rule names an event the evaluator never emits,
+or anything but `server.offline` starts enabled. `deploy/monitor-rules/apply.sh` creates missing
+rules by name (dry run unless `--apply`; never edits or deletes). **Rules are created by a person
+with that script, not by a deploy.** Enable each one once every server reports the data it needs.
+
+**Snooze and maintenance.** `POST /admin/servers/{id}/snoozes {event, minutes | until, reason}`
+(editor, ≤ 30 days, server events only) silences one event for one server;
+`PUT /admin/servers/{id}/maintenance {until}` (editor, ≤ 14 days) silences all of them, `DELETE`
+ends it. Both are audited. `GET /admin/servers/{id}/alerts` shows what holds now, each marked
+`snoozed`. Worker snoozes exist in the table (`worker_id`) for the web's later use; there is no
+route for them yet.
+
+**Worker updates.** lattice-runner's `worker_updates` (APL-925, T4: apt simulation every 6 h)
+replaces the worker's pending `server_updates` rows and upserts `server_update_status` by
+`worker_id`. Pending rows keep `first_seen_at` across reports (servers too), so "overdue" counts
+from when an update first appeared. `GET /admin/updates` lists every server and worker that has
+reported, with pending, security, critical and reboot-required counts.
 
 ### Managed database lifecycle
 
@@ -1203,7 +1261,8 @@ re-run something equivalent if you change the SQL.
 - **Docker registries** — `registry/client.go` speaks the Registry v2 API for repo/tag listing,
   credential tests, and manifest-digest polling (the `watcher` uses digests to detect `latest`
   re-pushes).
-- **SMTP** — `mailer/` sends alert emails; config lives in the `settings` table.
+- **Mail** — `mailer/` sends alert emails through SMTP (config in the `settings` table) and/or
+  Courier (`courier.appleby.cloud`, app `lattice`), picked by `MAIL_PROVIDER`: see *Alert email*.
 - **GitHub** — `versions/` polls release tags for update availability.
 - **An OAuth2/OIDC IDP** — optional SSO; config in `settings` (`sso.*`) with `SSO_*` env-var
   fallback. Provider-agnostic, with special handling for a "Forta envelope" response shape.
@@ -1436,6 +1495,14 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | DELETE | `/servers/{id}` | `ServerHandler.HandleDeleteServer` `[S]` (soft delete, revokes host tokens, drops the socket) |
 | GET | `/servers/{id}/inventory` · `/health` · `/updates` · `/capacity` · `/vms` | stored reports (`/updates` → `{pending, history, status}`, `/capacity` → `{report, summary}`) |
 | POST | `/servers/{id}/refresh` | `ServerHandler.HandleRefreshServer` `[E]` `{what}` → 409 when not connected |
+| GET | `/servers/{id}/metrics` | `HandleGetServerMetrics` `?range=` 1h/6h/24h/7d/30d/180d/2y → `{resolution, since, host, volumes}` |
+| GET | `/servers/{id}/vms/{hv_id}/metrics` | `HandleGetServerVMMetrics` (`all` for every VM) |
+| GET | `/servers/{id}/forecast` | `HandleGetServerForecast` → `{volumes, ram, workers, window_days}` |
+| GET | `/servers/{id}/alerts` | `ServerHandler.HandleGetServerAlerts` → `{alerts, snoozes, maintenance_until, in_maintenance}` |
+| POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` `[E]` |
+| DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` `[E]` |
+| PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` `[E]` |
+| GET | `/updates` | `HandleGetFleetUpdates` — fleet Updates page (servers and workers) |
 
 Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSRF-exempt) and
 `GET /install/host` (the PowerShell installer, rate-limit-exempt like `/install/runner`).
@@ -1740,6 +1807,39 @@ database the scan reads; `status: degraded` on `/admin/health`; and the `control
 Monitor event. A full disk can also stop the Monitor spool, so the anomaly and `/admin/health`
 are the ground truth. Samples older than 5 minutes are dropped.
 
+### Alert email (SMTP → Courier, APL-895)
+
+Alert mail (`mailer.Notify` / `Send` / `SendSync`, the SMTP test button) leaves through the
+provider `MAIL_PROVIDER` picks. Whether alerts are on (`smtp.enabled`) and who gets them
+(`smtp.recipients`) stay in the `settings` table for every provider; the SMTP host fields matter
+only to the SMTP path.
+
+| Env var | Default | Purpose |
+|---------|---------|---------|
+| `MAIL_PROVIDER` | `smtp` | `smtp`: the settings SMTP server only. `courier`: Courier only. `both`: SMTP delivers, and a copy goes to Courier (shadow capture); Courier's failure is logged (`courier shadow send failed`), never the send's. Unknown values mean `smtp` |
+| `LATTICE_COURIER_KEY` | — | The Courier app key (`crr_live_…`), Keyring **`LATTICE_COURIER_KEY`**, put in `/opt/lattice/.env` like the other secrets. Required for `courier`/`both` |
+| `COURIER_URL` | `https://courier.appleby.cloud` | Courier's API |
+| `COURIER_FROM` | `lattice@appleby.cloud` | From address on Courier mail: must be on a domain granted to the Courier app (appleby.cloud). The display name is `smtp.from_name`, else `Lattice` |
+
+`mailer/courier.go` uses `github.com/aidenappl/courier-go` (v0.1.0): one `/v1/send` per alert,
+every recipient their own copy, tag `lattice-alert`. The client retries 429 (not a daily limit),
+5xx and network errors with one Idempotency-Key, so a retried send is never delivered twice.
+Courier answering **suppressed** (every recipient bounced or complained before) is final:
+`mailer.ErrSuppressed`, logged as a warning, not an error, and not retried. A 401/400 is a
+config problem and is returned as an error (the SMTP test button shows it).
+
+**Cutover runbook** (the Courier app `lattice` starts in **shadow** mode: captured, not delivered):
+1. Put `LATTICE_COURIER_KEY` in `/opt/lattice/.env`, set `MAIL_PROVIDER=both`, recreate
+   `lattice-api`. SMTP still delivers; Courier captures every alert (dashboard → app `lattice` →
+   messages, status `shadowed`). Run for a day; compare the captured mail with what SMTP sent.
+2. Switch the Courier app to **live**, then `MAIL_PROVIDER=courier` and recreate `lattice-api`.
+   Use the SMTP test button (`POST /smtp-config/test`) to confirm a delivery.
+3. Keep the SMTP settings and path for **30 days** as the fallback; only then remove them.
+
+**Rollback:** `MAIL_PROVIDER=smtp` and recreate `lattice-api` (the SMTP settings were never
+touched). If Courier itself is the problem, also pause the app there so queued alerts don't go
+out late.
+
 ### Monitor telemetry
 
 `lattice-api` reports to the **appleby** Monitor zone through `go-monitor` (`telemetry/`).
@@ -1917,10 +2017,16 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-120: partitioning DDL, size guard, maintenance, volume report on real MariaDB
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run 'TestMigrate|TestContainerLogVolume' -v ./partitions/ ./query/
+# APL-923/925: Servers schema (030, 031 applied twice), join-token race, metrics rollup, snoozes, fleet updates
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run 'TestServer|TestUpdates' -v ./query/
 docker rm -f lattice-it-db
-``` **CI runs all
-four of the above in a `test` job that `build-and-push` depends on**, so unformatted code or a
-failing test now blocks the image build and the deploy. If you changed
+```
+
+**CI runs the four checks at the top of this section** (`gofmt -l`, build, vet, `go test ./...`)
+in a `test` job that `build-and-push` depends on, so unformatted code or a failing unit test blocks
+the image build and the deploy. **CI does not run the `-tags integration` tests above** (it has no
+MariaDB): they are on you. If you changed
 a route, exercise it against a running instance or via `lattice-mcp` — schema-level confidence is
 not enough for a control-plane that dispatches real Docker commands.
 

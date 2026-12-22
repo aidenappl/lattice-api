@@ -16,6 +16,8 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 )
 
+require github.com/aidenappl/courier-go v0.1.0
+
 require (
 	filippo.io/edwards25519 v1.1.1 // indirect
 	github.com/aidenappl/go-forta v1.13.1

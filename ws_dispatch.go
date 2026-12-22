@@ -372,6 +372,13 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 				"payload":   msg.Payload,
 			})
 
+		case socket.MsgWorkerUpdates:
+			if err := routers.IngestWorkerUpdates(session.WorkerID, msg); err != nil {
+				logger.WarnCtx(context.Background(), "worker", "failed to store worker updates", logger.F{"worker_id": session.WorkerID, "error": err})
+			} else {
+				adminHub.BroadcastJSON(map[string]any{"type": "worker_updates", "worker_id": session.WorkerID})
+			}
+
 		case socket.MsgWorkerActionStatus:
 			adminHub.BroadcastJSON(map[string]any{
 				"type":      "worker_action_status",

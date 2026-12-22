@@ -22,7 +22,10 @@ const (
 	MsgWorkerActionStatus    = "worker_action_status"
 	MsgWorkerShutdown        = "worker_shutdown"
 	MsgWorkerCrash           = "worker_crash"
-	MsgLifecycleLog          = "lifecycle_log"
+	// MsgWorkerUpdates is lattice-runner's apt report (APL-925), unsolicited
+	// every 6 h and 30 s after start.
+	MsgWorkerUpdates = "worker_updates"
+	MsgLifecycleLog  = "lifecycle_log"
 )
 
 // Orchestrator -> Worker message types

@@ -80,6 +80,20 @@ var (
 	RegistryUsername = getEnv("REGISTRY_USERNAME", "")
 	RegistryPassword = getEnv("REGISTRY_PASSWORD", "")
 
+	// Alert email provider (APL-895): "smtp" (default, the settings-table
+	// SMTP server), "courier" (Courier's API with LATTICE_COURIER_KEY), or
+	// "both" (SMTP delivers; Courier gets a copy too, captured while the
+	// Courier app is in shadow mode). Unknown values fall back to smtp.
+	MailProvider = getEnv("MAIL_PROVIDER", "smtp")
+	// LatticeCourierKey is the Courier app key (Keyring LATTICE_COURIER_KEY,
+	// put in the host's .env like the other secrets). Required for courier
+	// and both.
+	LatticeCourierKey = getEnv("LATTICE_COURIER_KEY", "")
+	CourierURL        = getEnv("COURIER_URL", "https://courier.appleby.cloud")
+	// CourierFrom is the From address Courier mail uses: it must be on a
+	// domain granted to the Courier app (appleby.cloud).
+	CourierFrom = getEnv("COURIER_FROM", "lattice@appleby.cloud")
+
 	// Monitor telemetry — all optional. Without MONITOR_INGEST_URL no event
 	// leaves the process and nothing else changes. Monitor runs as a Lattice
 	// stack, so it can never be a boot requirement here: with MONITOR_SPOOL_DIR

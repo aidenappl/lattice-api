@@ -39,17 +39,19 @@ func serversDB(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := conn.Exec(`CREATE TABLE workers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL)`); err != nil {
+	if _, err := conn.Exec(`CREATE TABLE workers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL, active TINYINT(1) NOT NULL DEFAULT 1)`); err != nil {
 		t.Fatal(err)
 	}
-	mig, err := os.ReadFile("../db/migrations/030_servers.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for pass := 0; pass < 2; pass++ {
-		for _, s := range sqlStatements(string(mig)) {
-			if _, err := conn.Exec(s); err != nil {
-				t.Fatalf("pass %d: %v\n%s", pass, err, s)
+	for _, file := range []string{"030_servers.sql", "031_server_metrics.sql"} {
+		mig, err := os.ReadFile("../db/migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, s := range sqlStatements(string(mig)) {
+				if _, err := conn.Exec(s); err != nil {
+					t.Fatalf("%s pass %d: %v\n%s", file, pass, err, s)
+				}
 			}
 		}
 	}

@@ -52,6 +52,11 @@ services:
       FORTA_CALLBACK_URL: "${FORTA_CALLBACK_URL:-}"
       FORTA_JWT_SIGNING_KEY: "${FORTA_JWT_SIGNING_KEY:-}"
       FORTA_COOKIE_DOMAIN: "${FORTA_COOKIE_DOMAIN:-}"
+      # Alert email (APL-895): smtp | courier | both. See AGENTS.md "Alert email".
+      MAIL_PROVIDER: "${MAIL_PROVIDER:-smtp}"
+      LATTICE_COURIER_KEY: "${LATTICE_COURIER_KEY:-}"
+      COURIER_URL: "${COURIER_URL:-https://courier.appleby.cloud}"
+      COURIER_FROM: "${COURIER_FROM:-lattice@appleby.cloud}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${DOCKER_COMPOSE_DIR:-/opt/lattice}:/opt/lattice  # read-write: a versioned self-update rewrites .env
