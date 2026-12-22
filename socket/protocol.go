@@ -24,7 +24,7 @@ const (
 	// MsgWorkerUpdates is lattice-runner's apt report (APL-925), unsolicited
 	// every 6 h and 30 s after start.
 	MsgWorkerUpdates = "worker_updates"
-	MsgLifecycleLog          = "lifecycle_log"
+	MsgLifecycleLog  = "lifecycle_log"
 )
 
 // Orchestrator -> Worker message types

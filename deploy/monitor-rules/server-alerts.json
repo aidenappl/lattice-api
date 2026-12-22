@@ -1,0 +1,995 @@
+{
+  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline starts disabled: enable each once every server reports the data it needs. query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
+  "rules": [
+    {
+      "name": "lattice-host: Server offline",
+      "event": "server.offline",
+      "description": "lattice-host has not been connected for 2 minutes (data.server_name, data.last_seen_at). Check the host is up and reachable, then the lattice-host service (Get-Service lattice-host, Application event log source lattice-host) and its outbound HTTPS to lattice-api. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.offline"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-host: Server Hyper-V service down",
+      "event": "server.service.down",
+      "description": "A Hyper-V service (vmms/vmcompute) is not running (health check hyperv.services). VMs cannot be managed and may be down: check Get-Service vmms,vmcompute and the Hyper-V-VMMS event log. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.service.down"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk unhealthy",
+      "event": "server.disk.unhealthy",
+      "description": "A physical disk reports unhealthy, or has uncorrected read/write errors (disk.health, disk.reliability). Check Get-PhysicalDisk and Get-StorageReliabilityCounter, back up affected VMs and plan the replacement. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.unhealthy"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Lattice VM unexpectedly off",
+      "event": "vm.unexpected_off",
+      "description": "A Lattice-managed VM (data.vm, data.lattice_vm_id) is not running. Its worker is down: check the VM in Hyper-V Manager and the Hyper-V-Worker event log, then start it. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "vm.unexpected_off"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server licence expiring (P1)",
+      "event": "server.licence.expiring",
+      "description": "The Windows licence expires in under 7 days (data.days_left, data.rearms_remaining). Rearm (slmgr /rearm, needs a reboot) or license the server now; an expired evaluation shuts down hourly. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.licence.expiring"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P1"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server licence expiring (P2)",
+      "event": "server.licence.expiring",
+      "description": "The Windows licence expires in under 30 days (data.days_left, data.rearms_remaining). Plan the rearm or licence (APL-810). Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.licence.expiring"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P2"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server critical update overdue",
+      "event": "server.update.critical_overdue",
+      "description": "A critical update has been pending for over 7 days (data.count, data.oldest_days). Check the server's Updates tab and schedule an install window. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.update.critical_overdue"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server update install failed",
+      "event": "server.update.install_failed",
+      "description": "An update failed to install in the last 7 days (data.updates). Check the HRESULT on the server's Updates tab and the WindowsUpdateClient event log. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.update.install_failed"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk low",
+      "event": "server.disk.low",
+      "description": "A volume is under 10% free (data.volume, data.free_pct). Find what grew (VHDX, checkpoints, logs) and free space before VMs pause. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.low"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server critical event",
+      "event": "server.event.critical",
+      "description": "A critical event: unexpected shutdown, NTFS corruption or bad blocks, a failed VSS writer, or an expiring certificate (data.check). Open the server's Health tab for the evidence. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.event.critical"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server CPU contention",
+      "event": "server.cpu.contention",
+      "description": "VMs are waiting for CPU: hypervisor wait per dispatch over 50 µs, or logical processors over 90% busy, averaged over 10 minutes. Check per-VM CPU on the server page and rebalance or lower the overcommit ratio. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.cpu.contention"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server memory low",
+      "event": "server.memory.low",
+      "description": "The host has under max(2 GB, 5%) memory available (data.available_mb). Check VM assigned vs demand memory and dynamic memory settings. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.memory.low"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk latency high",
+      "event": "server.disk.latency",
+      "description": "Worst disk latency is over 25 ms averaged over 10 minutes (data.latency_ms). Check which VMs are driving IO and the disk's health. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.latency"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk temperature",
+      "event": "server.disk.temperature",
+      "description": "A disk is at or near its temperature limit (data.disk, data.temperature_c). Check fans, airflow and the room. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.temperature"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server hardware errors (WHEA) (P1)",
+      "event": "server.hardware.whea",
+      "description": "Fatal or uncorrected hardware errors (WHEA) in the last 7 days. Check the WHEA-Logger events for the component (CPU, memory, PCIe) and plan a hardware check. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.hardware.whea"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P1"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 1800,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server hardware errors (WHEA) (P2)",
+      "event": "server.hardware.whea",
+      "description": "Corrected hardware errors (WHEA) in the last 7 days. Usually memory or PCIe: watch the rate and check the WHEA-Logger events. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.hardware.whea"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P2"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server NIC degraded",
+      "event": "server.nic.degraded",
+      "description": "A network adapter's link is down (data.nic). Check the cable, switch port and Get-NetAdapter. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.nic.degraded"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk wear (P2)",
+      "event": "server.disk.wear",
+      "description": "A disk is over 90% worn (data.disk, data.wear_pct). Replace it soon. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.wear"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P2"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk wear (P3)",
+      "event": "server.disk.wear",
+      "description": "A disk is over 80% worn (data.disk, data.wear_pct). Plan the replacement. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.disk.wear"
+        },
+        {
+          "field": "data.priority",
+          "operator": "eq",
+          "value": "P3"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server security update overdue",
+      "event": "server.update.security_overdue",
+      "description": "A security update has been pending for over 14 days (data.count, data.oldest_days). Schedule an install window. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.update.security_overdue"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server patch missed",
+      "event": "server.update.patch_missed",
+      "description": "No update has been installed for over 35 days while updates are pending: a Patch Tuesday was missed. Schedule patching. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.update.patch_missed"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server reboot overdue",
+      "event": "server.reboot.overdue",
+      "description": "A reboot has been pending for over 7 days (data.reboot_pending_since). Installed updates are not active until it reboots: schedule one. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.reboot.overdue"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server update check stale",
+      "event": "server.update.check_stale",
+      "description": "Windows Update has not checked successfully in 24 hours, or the last check failed (data.check_error). Check the wuauserv service and the agent's updates module. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.update.check_stale"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server Defender stale",
+      "event": "server.defender.stale",
+      "description": "Defender is disabled, or its definitions are over 72 hours old (data.definitions_age_hours). Run Update-MpSignature and check WSUS/Windows Update reachability. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.defender.stale"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server capacity low",
+      "event": "server.capacity.low",
+      "description": "Under 2 vCPU or 4 GB is left to allocate (data.vcpu_free, data.memory_allocatable_mb): no new S worker fits. Check the Capacity tab; free up or add capacity. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.capacity.low"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server storage overprovisioned",
+      "event": "server.storage.overprovisioned",
+      "description": "Dynamic VHDX growth could exceed a volume's free space (storage.overprovisioning). Check the server's Health tab for the volumes and disks. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.storage.overprovisioned"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server checkpoint stale",
+      "event": "server.checkpoint.stale",
+      "description": "A VM checkpoint is old (checkpoints.age). Old checkpoints grow AVHDX chains and slow disks: merge or delete them. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.checkpoint.stale"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server time drift",
+      "event": "server.time.drift",
+      "description": "The host clock is drifting from its time source (time.drift). Check w32tm /query /status and the time source. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.time.drift"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Server disk full forecast",
+      "event": "server.forecast.disk_full",
+      "description": "At the current growth rate a volume fills within 14 days (data.volume, data.days_to_full). Check the server's forecast and free space. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.forecast.disk_full"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: lattice-host over budget",
+      "event": "server.agent.overbudget",
+      "description": "lattice-host is using over 5% CPU or 300 MB memory (10 min average). Check the agent version and report it. Open https://lattice.appleby.cloud/servers and pick the server named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.agent.overbudget"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Worker security update overdue",
+      "event": "worker.update.security_overdue",
+      "description": "A worker has had apt security updates pending for over 14 days (data.worker_name, data.count). Patch it (apt upgrade) in a quiet window. Open https://lattice.appleby.cloud/workers and pick the worker named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "worker.update.security_overdue"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "lattice-host: Worker reboot overdue",
+      "event": "worker.reboot.overdue",
+      "description": "A worker has needed a reboot for over 7 days (data.worker_name, data.reboot_pending_since). Drain and reboot it from Lattice. Open https://lattice.appleby.cloud/workers and pick the worker named in the event. Emitted by lattice-api every minute while it holds (APL-925).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "worker.reboot.overdue"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 120,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": false
+    }
+  ]
+}
