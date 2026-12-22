@@ -57,10 +57,22 @@ services:
       LATTICE_COURIER_KEY: "${LATTICE_COURIER_KEY:-}"
       COURIER_URL: "${COURIER_URL:-https://courier.appleby.cloud}"
       COURIER_FROM: "${COURIER_FROM:-lattice@appleby.cloud}"
+      # VM provisioning (APL-930). See AGENTS.md "VM provisioning".
+      VM_ORCHESTRATOR_URL: "${VM_ORCHESTRATOR_URL:-}"
+      VM_SSH_AUTHORIZED_KEYS: "${VM_SSH_AUTHORIZED_KEYS:-}"
+      UNIFI_URL: "${UNIFI_URL:-}"
+      UNIFI_API_KEY: "${UNIFI_API_KEY:-}"
+      UNIFI_SITE: "${UNIFI_SITE:-}"
+      UNIFI_IP_RANGE: "${UNIFI_IP_RANGE:-}"
+      # The gateway's self-signed certificate: a PEM under ./certs (mounted
+      # read-only below, e.g. /etc/lattice/certs/unifi-ca.pem) and/or a pin.
+      UNIFI_CA_FILE: "${UNIFI_CA_FILE:-}"
+      UNIFI_TLS_FINGERPRINT: "${UNIFI_TLS_FINGERPRINT:-}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${DOCKER_COMPOSE_DIR:-/opt/lattice}:/opt/lattice  # read-write: a versioned self-update rewrites .env
       - /root/.docker:/root/.docker
+      - ${DOCKER_COMPOSE_DIR:-/opt/lattice}/certs:/etc/lattice/certs:ro
     depends_on:
       mariadb:
         condition: service_healthy

@@ -23,10 +23,12 @@ type Client struct {
 	BaseURL, APIKey, Site string
 	First, Last           netip.Addr
 	HTTP                  *http.Client
+	// TLSMode is how the controller's certificate is trusted (TLSMode*).
+	TLSMode string
 }
 
 // New returns nil, nil when UniFi is not configured (url or key empty).
-func New(baseURL, apiKey, site, ipRange string) (*Client, error) {
+func New(baseURL, apiKey, site, ipRange string, tlsOpt TLSOptions) (*Client, error) {
 	if baseURL == "" || apiKey == "" {
 		return nil, nil
 	}
@@ -37,8 +39,18 @@ func New(baseURL, apiKey, site, ipRange string) (*Client, error) {
 	if site == "" {
 		site = "default"
 	}
+	cfg, mode, err := TLSConfig(tlsOpt)
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: 15 * time.Second}
+	if cfg != nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = cfg
+		hc.Transport = tr
+	}
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, Site: site, First: first, Last: last,
-		HTTP: &http.Client{Timeout: 15 * time.Second}}, nil
+		HTTP: hc, TLSMode: mode}, nil
 }
 
 // ParseRange parses "a.b.c.d-a.b.c.e" (IPv4, first <= last).

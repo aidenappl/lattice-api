@@ -53,7 +53,7 @@ func TestReserveAndRelease(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL, "k", "", "10.0.5.10-10.0.5.20")
+	c, err := New(srv.URL, "k", "", "10.0.5.10-10.0.5.20", TLSOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +67,11 @@ func TestReserveAndRelease(t *testing.T) {
 	if err := c.Release(context.Background(), "00:15:5d:4c:00:01"); err != nil || len(forgot) != 1 {
 		t.Errorf("release: %v %v", err, forgot)
 	}
-	bad, _ := New(srv.URL, "wrong", "", "10.0.5.10-10.0.5.20")
+	bad, _ := New(srv.URL, "wrong", "", "10.0.5.10-10.0.5.20", TLSOptions{})
 	if _, err := bad.Reserve(context.Background(), "00:15:5d:4c:00:01", "x", nil); err == nil {
 		t.Error("bad key accepted")
 	}
-	if c, err := New("", "", "", ""); c != nil || err != nil {
+	if c, err := New("", "", "", "", TLSOptions{}); c != nil || err != nil {
 		t.Error("unconfigured should be nil, nil")
 	}
 }

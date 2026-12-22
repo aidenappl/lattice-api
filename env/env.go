@@ -93,6 +93,11 @@ var (
 	UnifiAPIKey  = getEnv("UNIFI_API_KEY", "")
 	UnifiSite    = getEnvNonEmpty("UNIFI_SITE", "default")
 	UnifiIPRange = getEnv("UNIFI_IP_RANGE", "")
+	// The controller's certificate: UNIFI_CA_FILE (PEM path, mounted
+	// read-only) and/or UNIFI_TLS_FINGERPRINT (leaf SHA-256 pin). Neither =
+	// system roots. Verification is never skipped.
+	UnifiCAFile         = getEnv("UNIFI_CA_FILE", "")
+	UnifiTLSFingerprint = getEnv("UNIFI_TLS_FINGERPRINT", "")
 	// Alert email provider (APL-895): "smtp" (default, the settings-table
 	// SMTP server), "courier" (Courier's API with LATTICE_COURIER_KEY), or
 	// "both" (SMTP delivers; Courier gets a copy too, captured while the
