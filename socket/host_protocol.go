@@ -29,16 +29,16 @@ const (
 // refuses a command for a module that is not in its writable_modules with a
 // host_job_status failed, error HostErrModuleNotWritable.
 const (
-	MsgHostRefresh     = "host_refresh"
-	MsgVMCreate        = "vm_create"
-	MsgVMStart         = "vm_start"
-	MsgVMStop          = "vm_stop"
-	MsgVMResize        = "vm_resize"
-	MsgVMDelete        = "vm_delete"
-	MsgVMConsole       = "vm_console"
-	MsgUpdatesInstall  = "updates_install"
-	MsgLicenceRearm    = "licence_rearm"
-	MsgHostReboot      = "host_reboot"
+	MsgHostRefresh    = "host_refresh"
+	MsgVMCreate       = "vm_create"
+	MsgVMStart        = "vm_start"
+	MsgVMStop         = "vm_stop"
+	MsgVMResize       = "vm_resize"
+	MsgVMDelete       = "vm_delete"
+	MsgVMConsole      = "vm_console"
+	MsgUpdatesInstall = "updates_install"
+	MsgLicenceRearm   = "licence_rearm"
+	MsgHostReboot     = "host_reboot"
 )
 
 // HostErrModuleNotWritable is host_job_status.error for a refused command.
