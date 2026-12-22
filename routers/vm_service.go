@@ -50,13 +50,35 @@ type VMActor struct {
 	UserID       *int
 	TokenID      *int
 	AgentSession *string
+	// IsToken is true when an API token authenticated the request; Scopes
+	// are its scopes ("" = unrestricted legacy token).
+	IsToken bool
+	Scopes  string
 }
 
-// VMGuard can refuse an operation before it happens (op: plan, create,
-// start, stop, resize, retry, destroy). nil allows everything the route's
-// role check allowed. APL-931 (T8) plugs agent scopes, quotas, the kill
-// switch, rate limits and the circuit breaker in here.
-type VMGuard func(ctx context.Context, actor VMActor, op string, spec *VMSpec) error
+// VMGuardRequest is one operation for the guard to judge.
+type VMGuardRequest struct {
+	Op     string // plan, create, start, stop, resize, retry, destroy
+	Actor  VMActor
+	Spec   *VMSpec // plan/create: the VM; resize: the new size
+	Add    VMSpec  // capacity the op adds (create: the spec; resize: the growth)
+	Image  string
+	Ref    *string
+	VM     *structs.VM // the existing VM (start, stop, resize, retry, destroy)
+	Server *structs.Server
+	// Fit and the server's budgets, when placement is known.
+	Fit         string
+	VCPUBudget  int
+	RAMBudgetMB int64
+	// Engine reads inside the caller's transaction when set.
+	Engine db.Queryable
+}
+
+// VMGuard can refuse an operation before it happens. nil allows everything
+// the route's role check allowed. AgentControls.Guard (APL-929) is the
+// production guard: API-token scopes, quotas, host share, the kill switch,
+// the rate limit and the circuit breaker.
+type VMGuard func(ctx context.Context, req VMGuardRequest) error
 
 // VMService provisions and tracks VMs.
 type VMService struct {
@@ -83,7 +105,10 @@ func (s *VMService) now() time.Time {
 type VMError struct {
 	Status  int
 	Message string
-	Data    any
+	// Code is the response error_code (0 = 1000). Agent refusals use
+	// 41xx with data.code naming the refusal (see AGENTS.md).
+	Code int
+	Data any
 }
 
 func (e *VMError) Error() string { return e.Message }
@@ -370,10 +395,8 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 			return nil, vmErr(409, "a vm or worker already uses that name")
 		}
 	}
-	if s.Guard != nil {
-		if err := s.Guard(ctx, actor, "plan", &req.VMSpec); err != nil {
-			return nil, err
-		}
+	if err := s.guard(ctx, VMGuardRequest{Op: "plan", Actor: actor, Spec: &req.VMSpec, Add: req.VMSpec, Image: req.Image}); err != nil {
+		return nil, err
 	}
 	auto := false
 	explicit := 0
@@ -404,6 +427,13 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 				return nil, vmErr(409, why)
 			}
 		} else if s.placeable(&srv) != "" {
+			continue
+		}
+		if actor.IsToken && !srv.AgentProvisioningEnabled {
+			if srv.ID == explicit {
+				return nil, AgentDenied(403, ErrCodeProvisioningDisabled, "provisioning_disabled", "agent provisioning is off on this server",
+					map[string]any{"scope": "server", "server_id": srv.ID})
+			}
 			continue
 		}
 		in, capRep, err := fitInput(db.DB, &srv)
@@ -440,6 +470,16 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 		chosen = &cands[0]
 	}
 
+	if chosen.fit.Fit != FIT_NO_FIT {
+		in, _, ferr := fitInput(db.DB, &chosen.srv)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if err := s.guard(ctx, VMGuardRequest{Op: "plan", Actor: actor, Spec: &req.VMSpec, Add: req.VMSpec, Image: req.Image,
+			Server: &chosen.srv, Fit: chosen.fit.Fit, VCPUBudget: chosen.fit.VCPUBudget, RAMBudgetMB: in.MemoryTotalMB - in.ReserveMB}); err != nil {
+			return nil, err
+		}
+	}
 	spec := planSpec{ServerID: chosen.srv.ID, Image: req.Image, Name: req.Name, VMSpec: req.VMSpec}
 	resp := &VMPlanResponse{
 		Fit: chosen.fit.Fit, Detail: chosen.fit, Spec: spec,
@@ -548,15 +588,12 @@ func (s *VMService) Create(ctx context.Context, actor VMActor, req VMCreateReque
 		return nil, false, vmErr(409, "plan is corrupt; plan again")
 	}
 	if d := SpecDrift(spec, req); len(d) > 0 {
-		return nil, false, &VMError{Status: 409, Message: "spec differs from the plan: " + strings.Join(d, ", "), Data: map[string]any{"drift": d, "plan": spec}}
+		return nil, false, AgentDenied(409, ErrCodeSpecDrift, "spec_drift", "spec differs from the plan: "+strings.Join(d, ", "),
+			map[string]any{"drift": d, "plan": spec})
 	}
 	if s.now().After(plan.ExpiresAt) {
-		return nil, false, vmErr(410, "plan expired; plan again")
-	}
-	if s.Guard != nil {
-		if err := s.Guard(ctx, actor, "create", &spec.VMSpec); err != nil {
-			return nil, false, err
-		}
+		return nil, false, AgentDenied(410, ErrCodePlanExpired, "plan_expired", "plan expired; plan again",
+			map[string]any{"expired_at": plan.ExpiresAt})
 	}
 	srv, err := query.GetServerByID(db.DB, spec.ServerID)
 	if err != nil {
@@ -577,6 +614,13 @@ func (s *VMService) Create(ctx context.Context, actor VMActor, req VMCreateReque
 			}
 		}
 	}()
+	// A token's creates are serialised on its api_tokens row, so two
+	// concurrent creates cannot both fit under its quota.
+	if actor.TokenID != nil {
+		if err = query.LockAPIToken(tx, *actor.TokenID); err != nil {
+			return nil, false, err
+		}
+	}
 	if err = query.LockServer(tx, spec.ServerID); err != nil {
 		return nil, false, err
 	}
@@ -594,6 +638,11 @@ func (s *VMService) Create(ctx context.Context, actor VMActor, req VMCreateReque
 	fit := FitVM(in, spec.VMSpec)
 	if fit.Fit == FIT_NO_FIT {
 		err = &VMError{Status: 409, Message: "no longer fits on the server; plan again", Data: fit}
+		return nil, false, err
+	}
+	if err = s.guard(ctx, VMGuardRequest{Op: "create", Actor: actor, Spec: &spec.VMSpec, Add: spec.VMSpec, Image: spec.Image,
+		Ref: req.Ref, Server: srv, Fit: fit.Fit, VCPUBudget: fit.VCPUBudget, RAMBudgetMB: in.MemoryTotalMB - in.ReserveMB,
+		Engine: tx}); err != nil {
 		return nil, false, err
 	}
 	name := spec.Name
@@ -786,7 +835,8 @@ func (s *VMService) broadcast(id int) {
 // join) and asks the host for the console tail.
 func (s *VMService) fail(ctx context.Context, vm *structs.VM, msg string) {
 	status := structs.VM_FAILED
-	s.update(ctx, vm.ID, query.VMUpdate{Status: &status, Error: &msg})
+	failedAt := s.now()
+	s.update(ctx, vm.ID, query.VMUpdate{Status: &status, Error: &msg, FailedAt: &failedAt})
 	if vm.WorkerID != nil {
 		if err := query.DeactivateWorkerTokens(db.DB, *vm.WorkerID); err != nil {
 			logger.ErrorCtx(ctx, "vm", "could not revoke failed vm's worker token", logger.F{"vm_id": vm.ID, "error": err})
@@ -952,11 +1002,14 @@ func (s *VMService) OnWorkerRegistered(ctx context.Context, workerID int, ip str
 
 // ---- actions ----
 
-func (s *VMService) guard(ctx context.Context, actor VMActor, op string, spec *VMSpec) error {
+func (s *VMService) guard(ctx context.Context, req VMGuardRequest) error {
 	if s.Guard == nil {
 		return nil
 	}
-	return s.Guard(ctx, actor, op, spec)
+	if req.Engine == nil {
+		req.Engine = db.DB
+	}
+	return s.Guard(ctx, req)
 }
 
 func (s *VMService) command(ctx context.Context, vm *structs.VM, op, msgType string, payload func(job string) any) error {
@@ -980,7 +1033,7 @@ func (s *VMService) Start(ctx context.Context, actor VMActor, vm *structs.VM) er
 	if vm.Status != structs.VM_STOPPED {
 		return vmErr(409, "only a stopped vm can be started")
 	}
-	if err := s.guard(ctx, actor, "start", nil); err != nil {
+	if err := s.guard(ctx, VMGuardRequest{Op: "start", Actor: actor, VM: vm}); err != nil {
 		return err
 	}
 	return s.command(ctx, vm, vmOpStart, socket.MsgVMStart, func(job string) any {
@@ -993,7 +1046,7 @@ func (s *VMService) Stop(ctx context.Context, actor VMActor, vm *structs.VM, for
 	if vm.Status != structs.VM_ONLINE && vm.Status != structs.VM_PROVISIONING {
 		return vmErr(409, "only an online or provisioning vm can be stopped")
 	}
-	if err := s.guard(ctx, actor, "stop", nil); err != nil {
+	if err := s.guard(ctx, VMGuardRequest{Op: "stop", Actor: actor, VM: vm}); err != nil {
 		return err
 	}
 	return s.command(ctx, vm, vmOpStop, socket.MsgVMStop, func(job string) any {
@@ -1036,7 +1089,8 @@ func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, r
 	if next.DiskGB < cur.DiskGB {
 		return nil, vmErr(400, "disks cannot shrink")
 	}
-	if err := s.guard(ctx, actor, "resize", &next); err != nil {
+	// Scope and ownership first; quota and host share once the fit is known.
+	if err := s.guard(ctx, VMGuardRequest{Op: "resize", Actor: actor, VM: vm}); err != nil {
 		return nil, err
 	}
 	if !s.HostHub.IsConnected(vm.ServerID) {
@@ -1065,9 +1119,14 @@ func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, r
 	if err != nil {
 		return nil, err
 	}
-	f := FitVM(in, ResizeDelta(cur, next))
+	delta := ResizeDelta(cur, next)
+	f := FitVM(in, delta)
 	if f.Fit == FIT_NO_FIT {
 		return &f, &VMError{Status: 409, Message: "the resize does not fit on the server", Data: f}
+	}
+	if err := s.guard(ctx, VMGuardRequest{Op: "resize", Actor: actor, VM: vm, Spec: &next, Add: delta, Server: srv,
+		Fit: f.Fit, VCPUBudget: f.VCPUBudget, RAMBudgetMB: in.MemoryTotalMB - in.ReserveMB, Engine: tx}); err != nil {
+		return nil, err
 	}
 	ps, err := json.Marshal(next)
 	if err != nil {
@@ -1107,7 +1166,11 @@ func (s *VMService) Retry(ctx context.Context, actor VMActor, vm *structs.VM) er
 	if vm.Status != structs.VM_FAILED {
 		return vmErr(409, "only a failed vm can be retried")
 	}
-	if err := s.guard(ctx, actor, "retry", &VMSpec{VCPU: vm.VCPU, RAMMB: vm.RAMMB, DiskGB: vm.DiskGB}); err != nil {
+	srv, err := query.GetServerByID(db.DB, vm.ServerID)
+	if err != nil {
+		return err
+	}
+	if err := s.guard(ctx, VMGuardRequest{Op: "retry", Actor: actor, VM: vm, Server: srv}); err != nil {
 		return err
 	}
 	if !s.HostHub.IsConnected(vm.ServerID) {
@@ -1137,6 +1200,10 @@ func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM) 
 	if vm.Status == structs.VM_DESTROYED {
 		return vmErr(409, "the vm is already destroyed")
 	}
+	// Scope and ownership before anything about the VM is revealed.
+	if err := s.guard(ctx, VMGuardRequest{Op: "destroy", Actor: actor, VM: vm}); err != nil {
+		return err
+	}
 	if vm.WorkerID != nil {
 		stacks, err := query.ActiveStacksOnWorker(db.DB, *vm.WorkerID)
 		if err != nil {
@@ -1145,9 +1212,6 @@ func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM) 
 		if len(stacks) > 0 {
 			return &VMError{Status: 409, Message: "the vm's worker still runs stacks; move or delete them first", Data: map[string]any{"stacks": stacks}}
 		}
-	}
-	if err := s.guard(ctx, actor, "destroy", nil); err != nil {
-		return err
 	}
 	// Never reached the host: nothing to delete there.
 	if vm.JobID == nil && vm.HVID == nil {
@@ -1306,6 +1370,9 @@ func (s *VMService) Tick(ctx context.Context) {
 	s.mu.Unlock()
 	if _, err := query.PurgeVMPlans(db.DB, now.Add(-24*time.Hour)); err != nil {
 		logger.WarnCtx(ctx, "vm", "plan purge failed", logger.F{"error": err})
+	}
+	if err := query.PurgeVMAgentAttempts(db.DB, now.Add(-AgentAttemptsRetention)); err != nil {
+		logger.WarnCtx(ctx, "vm", "agent attempt purge failed", logger.F{"error": err})
 	}
 }
 

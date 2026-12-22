@@ -17,7 +17,7 @@ import (
 const vmColumns = `id, server_id, worker_id, worker_token_id, name, image, vcpu, ram_mb, disk_gb, mac, ip,
 	unifi_reservation, hv_id, status, step, steps, job_id, attempt, error, drift, console_tail, pending_spec,
 	created_by_user_id, created_by_token_id, agent_session, reason, ref, plan_id, provisioning_at, online_at,
-	destroyed_at, updated_at, created_at`
+	destroyed_at, failed_at, updated_at, created_at`
 
 func scanVM(row scanner) (*structs.VM, error) {
 	var v structs.VM
@@ -25,7 +25,7 @@ func scanVM(row scanner) (*structs.VM, error) {
 	err := row.Scan(&v.ID, &v.ServerID, &v.WorkerID, &v.WorkerTokenID, &v.Name, &v.Image, &v.VCPU, &v.RAMMB,
 		&v.DiskGB, &v.MAC, &v.IP, &v.UnifiReservation, &v.HVID, &v.Status, &v.Step, &steps, &v.JobID,
 		&v.Attempt, &v.Error, &v.Drift, &v.ConsoleTail, &pending, &v.CreatedByUserID, &v.CreatedByTokenID,
-		&v.AgentSession, &v.Reason, &v.Ref, &v.PlanID, &v.ProvisioningAt, &v.OnlineAt, &v.DestroyedAt,
+		&v.AgentSession, &v.Reason, &v.Ref, &v.PlanID, &v.ProvisioningAt, &v.OnlineAt, &v.DestroyedAt, &v.FailedAt,
 		&v.UpdatedAt, &v.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -144,7 +144,7 @@ type VMUpdate struct {
 	RAMMB, DiskGB                                                              *int64
 	PendingSpec                                                                json.RawMessage
 	ClearError, ClearDrift, ClearPendingSpec, ClearUnifi                       bool
-	ProvisioningAt, OnlineAt, DestroyedAt                                      *time.Time
+	ProvisioningAt, OnlineAt, DestroyedAt, FailedAt                            *time.Time
 }
 
 func UpdateVM(engine db.Queryable, id int, u VMUpdate) error {
@@ -216,6 +216,9 @@ func UpdateVM(engine db.Queryable, id int, u VMUpdate) error {
 	}
 	if u.DestroyedAt != nil {
 		add("destroyed_at", *u.DestroyedAt)
+	}
+	if u.FailedAt != nil {
+		add("failed_at", *u.FailedAt)
 	}
 	if len(sets) == 0 {
 		return nil
