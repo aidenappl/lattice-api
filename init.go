@@ -192,10 +192,13 @@ func initApp() *appContext {
 	}}).Start(context.Background())
 	// APL-930: VM provisioning on servers with hyperv writable. Inert until
 	// someone plans a VM.
-	unifiClient, uerr := unifi.New(env.UnifiURL, env.UnifiAPIKey, env.UnifiSite, env.UnifiIPRange)
+	unifiClient, uerr := unifi.New(env.UnifiURL, env.UnifiAPIKey, env.UnifiSite, env.UnifiIPRange,
+		unifi.TLSOptions{CAFile: env.UnifiCAFile, Fingerprint: env.UnifiTLSFingerprint})
 	if uerr != nil {
 		logger.Error("vm", "UniFi disabled: bad configuration", logger.F{"error": uerr})
 		unifiClient = nil
+	} else if unifiClient != nil {
+		logger.Info("vm", "UniFi enabled", logger.F{"url": env.UnifiURL, "site": unifiClient.Site, "tls": unifiClient.TLSMode})
 	}
 	vmService := &routers.VMService{HostHub: hostHub, AdminHub: adminHub, Unifi: unifiClient,
 		OrchestratorURL: env.VMOrchestratorURL, SSHKeys: splitKeys(env.VMSSHAuthorizedKeys)}

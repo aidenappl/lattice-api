@@ -140,7 +140,7 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `healthscan/scanner.go` | Periodic worker-vs-DB reconciliation; emits `health_anomalies` to the admin hub. Includes `orphaned_database` / `orphaned_database_volume` from `db_sync` (`UpdateWorkerDatabaseOrphans`), and `low_disk` (`healthscan/low_disk.go`) from each online worker's latest heartbeat metrics (≤5 min old): free = `disk_total_mb − disk_used_mb` under 10% **or** under 5 GB. `GetAnomalies` also appends `control_plane_low_disk` live from `hostdisk` (see *Control-plane disk*). |
 | `hostdisk/` | Samples the control-plane host's own free space every minute (APL-121): root fs, `DOCKER_COMPOSE_DIR`, MariaDB's data dir. Feeds `control_plane_low_disk`, `/admin/health`'s `control_plane_disk`, and the `control_plane.low_disk` event. |
 | `vmseed/` | Renders a VM's NoCloud seed (APL-930) from `templates/`, verbatim copies of lattice-host's cloud-init templates; `TestTemplatesHavePlaceholders` pins the placeholder set. Keep them identical to lattice-host's. |
-| `unifi/` | UniFi Network client for VM fixed-IP reservations (`Reserve`, `Release`); `New` returns nil when `UNIFI_URL`/`UNIFI_API_KEY` are unset. |
+| `unifi/` | UniFi Network client for VM fixed-IP reservations (`Reserve`, `Release`); `New` returns nil when `UNIFI_URL`/`UNIFI_API_KEY` are unset; `tls.go` trusts the controller by `UNIFI_CA_FILE` and/or a `UNIFI_TLS_FINGERPRINT` pin, never by skipping verification. |
 | `watcher/watcher.go` | Polls registries for mutable-tag re-pushes (digest change) → fires `image.updated` / auto-deploy webhooks. |
 | `partitions/` | Day partitions for `container_logs` and `container_metrics` (APL-120): the partitioning DDL (migration 027's Go hook), the drop/create-ahead maintenance plan retention runs, and the boot-time `retention.unpartitioned` check. See *Log table partitions*. |
 | `retention/retention.go` | Hourly batch purge of old log/metric rows per retention window, including the server metric tables per resolution (1m 30d, 5m 180d, 1h 2y). Also `database_instance_events` (180d) and soft-deleted `database_snapshots` (90d, gated on `active = 0` via `purgeWhere` — a live snapshot row is the only record of where its remote file lives, so purging by age alone would orphan objects on the destination). |
@@ -982,6 +982,8 @@ host safety.
 | `UNIFI_URL`, `UNIFI_API_KEY` | *(unset: plain DHCP)* | UniFi OS controller, API key (`X-API-KEY`) |
 | `UNIFI_SITE` | `default` | |
 | `UNIFI_IP_RANGE` | — | `first-last` IPv4 range for fixed IPs; required with UniFi, a bad value disables UniFi (logged) |
+| `UNIFI_CA_FILE` | *(unset)* | PEM path trusted for the controller (prod: `<compose dir>/certs` mounted read-only at `/etc/lattice/certs`) |
+| `UNIFI_TLS_FINGERPRINT` | *(unset)* | SHA-256 of the controller's leaf certificate (hex, colons ok). Alone it replaces chain checks with the pin (for the gateway's self-signed cert); with `UNIFI_CA_FILE` both must pass. Neither = system roots. A bad value disables UniFi; the mode is logged at startup (`UniFi enabled`, `tls`). Verification is never skipped. |
 
 All are in `docker-compose.yml`'s lattice-api env with empty defaults; set them in the deployment's
 `.env`.
