@@ -33,7 +33,10 @@ rows in this database.
   `registries`, `database_instances`, `database_instance_events`, `database_snapshots`, `backup_destinations`, `networks`,
   `volumes`, `global_env_vars`, `templates`, `webhook_configs`, `deploy_tokens`, `api_tokens`,
   `worker_tokens`, `users`, `oidc_sessions`, `oidc_login_states`, `audit_log`, `settings`, `automations`,
-  `automation_runs` (both from `db/migrations/017_automations.sql`), and the log/metric tables.
+  `automation_runs` (both from `db/migrations/017_automations.sql`), the Servers tables `servers`,
+  `host_tokens`, `host_join_tokens`, `server_inventory`, `server_health_checks`, `server_updates`,
+  `server_update_status`, `server_capacity`, `server_vms_observed` (and `workers.server_id`, all from
+  `db/migrations/030_servers.sql`, see *Servers* below), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -534,13 +537,26 @@ not honoured.
 the WebSocket upgrade, since browsers/clients can't set headers on the handshake), SHA-256 hashes
 it, and looks it up in `worker_tokens` to resolve a `worker_id`.
 
+**Host auth** (APL-923) is a fourth, equally separate credential: `HostTokenAuth` reads
+`X-Host-Token` (or `?token=`, honoured **only** on a WebSocket upgrade), SHA-256 hashes it and looks
+it up in `host_tokens` joined to an active `servers` row, resolving a `server_id`. Host tokens are
+minted only by `POST /api/hosts/join`, which consumes a single-use, 30-minute join token
+(`host_join_tokens`, also SHA-256 at rest).
+
+**Session-only admin** (`RequireSessionAdmin`, APL-923): `DualAuthMiddleware` records *how* it
+authenticated (`GetAuthMethodFromContext`: `jwt_header`, `jwt_cookie`, `sso_session`,
+`api_token`). `RequireSessionAdmin` is `RequireAdmin` plus "not an API token": an admin's
+`lat_` token gets **403, `error_code` 4031, "requires a signed-in admin"**. Use it for actions a
+person must take themselves (server enrolment tokens, server settings, server delete). Lattice has
+no Forta roles; this is the "humans only" gate.
+
 **CSRF:** double-submit cookie (`lattice-csrf` / `X-CSRF-Token`), constant-time compare. Exempt:
 safe methods, an `Authorization: Bearer` request **that carries no session cookie** (API-token/JWT
 header clients don't need it; but a Bearer header does not waive CSRF for a request that also
 sends `lattice-access-token` or `lattice_session` — a cookie-authed browser request still gets
 checked; pinned by `TestCSRFBearerWithSessionCookieIsChecked`),
-`/auth/login`, `/auth/refresh`, `/ws/worker`, `/api/deploy/*`, `/api/automations/*`,
-`/auth/sso/callback`, `/auth/sso/backchannel-logout`.
+`/auth/login`, `/auth/refresh`, `/ws/worker`, `/ws/host`, `/api/hosts/join`, `/api/deploy/*`,
+`/api/automations/*`, `/auth/sso/callback`, `/auth/sso/backchannel-logout`.
 
 **SSO login CSRF:** the `state` parameter is bound to the browser and is single-use.
 `/auth/sso/login` sets an HttpOnly, `SameSite=Lax` cookie (`lattice_session_login`) holding the
@@ -639,6 +655,59 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 | **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
 | **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
 | **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker) |
+
+### Servers and the host protocol (APL-921 / APL-923)
+
+A **server** is a physical host (Windows Server + Hyper-V first) running
+[`lattice-host`](https://github.com/aidenappl/lattice-host), a **read-only** agent. Workers may
+later run as VMs on a server (`workers.server_id`, filled in by phase 3). Everything here is inert
+until a host enrols: no background loop, no cron, no change to existing routes.
+
+**Enrolment:** a signed-in admin mints a join token (`POST /admin/servers/join-tokens`, plaintext
+returned once, valid 30 min). On the host, `irm <api>/install/host | iex` with
+`$env:LATTICE_JOIN_TOKEN` set runs `install/host.ps1` (embedded, served at `/install/host`): download
+`lattice-host_windows_amd64.exe` from the release (`/releases/latest/download/…`, **never
+api.github.com**), verify it against the `.sha256` asset, install to `C:\Program Files\Lattice Host\`,
+then `join --api … --token …` → `service install --no-start` → add `NT SERVICE\LatticeHost` to
+Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) → restrict
+`C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify) → `service start`.
+`TestInstallHostScriptContract` pins the asset names and step order. `join` calls
+`POST /api/hosts/join {join_token, hostname, os_family, os_version, hypervisor, agent_version}` →
+`{success, message, data: {server_id, host_token}}`; 401 for a bad/used/expired token, 400 for a
+missing hostname. The consume is an atomic `UPDATE … WHERE used_at IS NULL AND expires_at > now`
+inside the server-creating transaction, so two joins racing one token create one server.
+
+**Connection:** the host dials `GET /ws/host` with `X-Host-Token`. `socket.HostHub` (separate from
+`WorkerHub`, cap `MaxHostSessions`) keeps one session per server; a reconnect replaces the old
+session and its disconnect does not mark the server offline. Keepalive as `/ws/worker` (ping 25 s,
+pong 60 s), read limit `HostMaxMessageSize` (1 MB). On connect the API sends
+`{type: "connected", payload: {server_time}}`, marks the server online, emits Monitor
+`server.connected` and broadcasts `server_connected` to admins; on disconnect, `server.disconnected`
+and `server_disconnected`. Wiring is `ws_host_dispatch.go`; ingest is
+`routers/server_ingest.go` (`ServerHandler.HandleHostMessage`).
+
+**Protocol** (`socket/host_protocol.go`, mirrored by lattice-host's `protocol/` package — change
+both together, and tell the other side first). Same envelope as the worker protocol; snake_case.
+
+| Direction | Type | Handling |
+|-----------|------|----------|
+| host → API | `host_registration` | updates `servers` (os, build, ubr, edition, hypervisor, agent_version, capabilities, writable_modules), status online |
+| host → API | `host_metrics` | **memory only** (`ServerLiveSamples`), broadcast as `server_metrics` on admin topic `server:<id>`; persisted by APL-925 |
+| host → API | `host_inventory` | stored whole in `server_inventory.data` |
+| host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
+| host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
+| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`) |
+| host → API | `host_job_status` | logged as Monitor `server.job_status` (phase 1 has no jobs table) |
+| API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
+
+Only `host_refresh` is sent in phase 1; the VM/update/licence/reboot types are reserved. A host
+refuses a command for a module not in its `writable_modules` with `host_job_status` failed,
+`error: "module_not_writable"`. Every successful store broadcasts `server_updated {server_id, what}`.
+
+**Capacity** (`routers/server_capacity.go`, `ComputeServerCapacity`): vCPU budget =
+⌊logical processors × `cpu_overcommit_ratio`⌋ (default 4); RAM allocatable = total −
+`ram_reserve_mb` (default 6144) − Σ max(startup, assigned) over observed VMs. Free values go
+negative when a host is over budget.
 
 ### Managed database lifecycle
 
@@ -1343,11 +1412,27 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/versions/refresh` | `HandleRefreshVersions` `[A]` |
 | POST | `/update/api` / `/update/web` | `HandleUpdateAPI` `[A]` / `HandleUpdateWeb` `[A]` (self-update via Docker socket; returns "already up to date" when the resolved image matches the running one — `?force=true` overrides) |
 
+**Servers** (APL-923; `[S]` = `RequireSessionAdmin`: admin with a browser session, never an API token)
+
+| Method | Path | Handler |
+|--------|------|---------|
+| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected`) |
+| POST | `/servers/join-tokens` | `HandleCreateHostJoinToken` `[S]` → `{token, expires_at}` once |
+| GET | `/servers/{id}` | `ServerHandler.HandleGetServer` → `{server, connected, live, capacity}` |
+| PATCH | `/servers/{id}` | `ServerHandler.HandleUpdateServer` `[S]` (`name`, `cpu_overcommit_ratio` 1–16, `ram_reserve_mb`, `vm_storage_path`, `vm_vswitch`; `""` clears the last two) |
+| DELETE | `/servers/{id}` | `ServerHandler.HandleDeleteServer` `[S]` (soft delete, revokes host tokens, drops the socket) |
+| GET | `/servers/{id}/inventory` · `/health` · `/updates` · `/capacity` · `/vms` | stored reports (`/updates` → `{pending, history, status}`, `/capacity` → `{report, summary}`) |
+| POST | `/servers/{id}/refresh` | `ServerHandler.HandleRefreshServer` `[E]` `{what}` → 409 when not connected |
+
+Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSRF-exempt) and
+`GET /install/host` (the PowerShell installer, rate-limit-exempt like `/install/runner`).
+
 **WebSocket**
 
 | Method | Path | Handler |
 |--------|------|---------|
 | GET | `/ws/worker` | `WorkerHandler` (`X-Worker-Token` / `?token=`) |
+| GET | `/ws/host` | `HostHandler` (`X-Host-Token` / `?token=` on the upgrade), see *Servers and the host protocol* |
 | GET | `/ws/admin` | `AdminHandler` wrapped in `DualAuthMiddleware` → `RejectPending`; the socket `AuthFunc` also rejects `pending`. The exec relay (`exec_start`/`exec_input`/`exec_resize`/`exec_close`) is gated to **editor+** using the role captured onto the `AdminSession` at connect — a `viewer` cannot open a container shell. |
 
 ---
@@ -1359,6 +1444,7 @@ Owner is **`aidenappl`** for the appleby.cloud repos.
 | Repo | Relationship |
 |------|--------------|
 | [`lattice-web`](https://github.com/aidenappl/lattice-web) | Next.js dashboard. Consumes `/admin/*` REST + `/ws/admin`. Field names in this API's JSON are its contract. |
+| [`lattice-host`](https://github.com/aidenappl/lattice-host) | Read-only agent on each physical server (Windows/Hyper-V). Dials `/ws/host` outbound. `socket/host_protocol.go` is the shared contract — change both together. |
 | [`lattice-runner`](https://github.com/aidenappl/lattice-runner) | The agent on each worker VM. Dials `/ws/worker` **outbound**, executes Docker ops, and implements the deploy strategies. The worker protocol in `socket/protocol.go` is the shared contract — change both together. |
 | [`lattice-mcp`](https://github.com/aidenappl/lattice-mcp) | MCP server exposing `/admin` as 125 Claude tools. **When you add/change/remove an `/admin` route, add or consciously skip the matching MCP tool in the same change** — lattice-mcp previously drifted ~2 months behind this API. `/admin/automations*` is mirrored by lattice-mcp **1.6.0** (10 tools) — ⚠️ publish it only after these routes are deployed, or every one of those tools 404s. That release also masks `webhook_token`/`webhook_path` and `http_request` step configs, which this API returns in full to an admin. |
 | [`forta-api`](https://github.com/aidenappl/forta-api) / [`forta-web`](https://github.com/aidenappl/forta-web) | The appleby.cloud SSO/identity provider. Lattice's SSO client can point at Forta (hence the "Forta envelope" handling in `sso/`), but Lattice no longer depends on `go-forta` — it uses a generic OAuth2/OIDC client and can run standalone on local auth. |
