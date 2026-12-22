@@ -80,6 +80,20 @@ var (
 	RegistryUsername = getEnv("REGISTRY_USERNAME", "")
 	RegistryPassword = getEnv("REGISTRY_PASSWORD", "")
 
+	// VM provisioning (APL-930). VMOrchestratorURL is the runner WebSocket URL
+	// written into a new VM's seed; VMSSHAuthorizedKeys (newline- or
+	// comma-separated OpenSSH public keys) go to its "lattice" admin user.
+	VMOrchestratorURL   = getEnvNonEmpty("VM_ORCHESTRATOR_URL", "wss://lattice-api.appleby.cloud/ws/worker")
+	VMSSHAuthorizedKeys = getEnv("VM_SSH_AUTHORIZED_KEYS", "")
+	// UniFi fixed-IP reservations for new VMs, all optional: without
+	// UNIFI_URL and UNIFI_API_KEY a VM gets plain DHCP and its IP comes from
+	// the runner's registration. UNIFI_IP_RANGE is "first-last", e.g.
+	// "10.0.5.100-10.0.5.199".
+	UnifiURL     = getEnv("UNIFI_URL", "")
+	UnifiAPIKey  = getEnv("UNIFI_API_KEY", "")
+	UnifiSite    = getEnvNonEmpty("UNIFI_SITE", "default")
+	UnifiIPRange = getEnv("UNIFI_IP_RANGE", "")
+
 	// Monitor telemetry — all optional. Without MONITOR_INGEST_URL no event
 	// leaves the process and nothing else changes. Monitor runs as a Lattice
 	// stack, so it can never be a boot requirement here: with MONITOR_SPOOL_DIR
@@ -161,4 +175,13 @@ func getEnvOrPanic(key string) string {
 		panic(fmt.Sprintf("missing required environment variable: '%v'", key))
 	}
 	return value
+}
+
+// getEnvNonEmpty is getEnv where an empty value also means unset: compose
+// passes "${X:-}" through as "".
+func getEnvNonEmpty(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }

@@ -30,6 +30,13 @@ services:
       ENVIRONMENT: "development"
       ALLOWED_ORIGINS: "http://localhost:3000"
       DOCKER_COMPOSE_DIR: "/compose"
+      # VM provisioning (APL-930); empty UNIFI_* = plain DHCP.
+      VM_ORCHESTRATOR_URL: "${VM_ORCHESTRATOR_URL:-}"
+      VM_SSH_AUTHORIZED_KEYS: "${VM_SSH_AUTHORIZED_KEYS:-}"
+      UNIFI_URL: "${UNIFI_URL:-}"
+      UNIFI_API_KEY: "${UNIFI_API_KEY:-}"
+      UNIFI_SITE: "${UNIFI_SITE:-}"
+      UNIFI_IP_RANGE: "${UNIFI_IP_RANGE:-}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Read-write: self-update rewrites .env here to pin/roll back versions.
