@@ -38,7 +38,8 @@ rows in this database.
   `server_update_status`, `server_capacity`, `server_vms_observed` (and `workers.server_id`, all from
   `db/migrations/030_servers.sql`), `server_metrics`, `server_vm_metrics`, `server_volume_metrics`,
   `server_alert_snoozes` (and `server_update_status.last_upgrade_at`, from
-  `db/migrations/031_server_metrics.sql`; see *Servers* below), and the log/metric tables.
+  `db/migrations/031_server_metrics.sql`; see *Servers* below), `vms` and `vm_plans` (from
+  `db/migrations/032_vms.sql`; see *VM provisioning* below), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -128,7 +129,7 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `crypto/crypto.go` | AES-256-GCM encrypt/decrypt for secrets at rest. Passthrough (no-op) when `ENCRYPTION_KEY` unset **only in non-production** — `Init()` **panics at boot** if the key is empty and `ENVIRONMENT=production`. `Decrypt` returns a real error on bad base64 / short input / auth failure (no silent plaintext fallthrough); callers propagate it. |
 | `migrate/encrypt.go` | One-off `migrate-encrypt` subcommand logic: encrypts existing plaintext secret values in-place (idempotent, transactional) so the DB can be moved from passthrough to an active `ENCRYPTION_KEY`. Target list must track every encrypted column/setting. |
 | `sso/` | `sso.go` (DB-backed `sso.*` config + the public `/auth/sso/config` payload), `provider.go` (config → `oidcsession.Provider`), `session.go` (the `go-oidc-session` `Manager`, rebuilt by `Reload()` when SSO settings are saved; the user resolver; the token `Sealer` over `crypto`). |
-| `responder/` | `responder.go` (success envelope: `New`/`NewCreated`/`NewWithCount`), `errors.go` (`SendError`/`SendErrorWithCode`), `templates.responder.go` (`BadBody`/`MissingBodyFields`/`QueryError`/`NotFound`). |
+| `responder/` | `responder.go` (success envelope: `New`/`NewCreated`/`NewWithCount`), `errors.go` (`SendError`/`SendErrorWithCode`/`SendErrorWithData`), `templates.responder.go` (`BadBody`/`MissingBodyFields`/`QueryError`/`NotFound`). |
 | `routers/` | ~80 handler files, `Handle<Verb><Entity>.router.go`. Most are plain funcs; six use struct receivers that hold hub refs (see *Handler types*). Also `deployment_monitor.go` (watchdog), `backfill_networks.go` (startup migration), `audit.go` (`logAudit` helper). |
 | `query/` | 27 query files, `{entity}.query.go`. squirrel builders; every function takes `db.Queryable` first. `errors.go` holds shared query errors. |
 | `structs/` | 20 `{Entity}.struct.go` domain types with `json` tags and pointer nullables. |
@@ -136,6 +137,8 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `registry/client.go` | Docker Registry v2 HTTP client — `Ping`, `ListRepositories`, `ListTags`, `GetManifestDigest`. |
 | `healthscan/scanner.go` | Periodic worker-vs-DB reconciliation; emits `health_anomalies` to the admin hub. Includes `orphaned_database` / `orphaned_database_volume` from `db_sync` (`UpdateWorkerDatabaseOrphans`), and `low_disk` (`healthscan/low_disk.go`) from each online worker's latest heartbeat metrics (≤5 min old): free = `disk_total_mb − disk_used_mb` under 10% **or** under 5 GB. `GetAnomalies` also appends `control_plane_low_disk` live from `hostdisk` (see *Control-plane disk*). |
 | `hostdisk/` | Samples the control-plane host's own free space every minute (APL-121): root fs, `DOCKER_COMPOSE_DIR`, MariaDB's data dir. Feeds `control_plane_low_disk`, `/admin/health`'s `control_plane_disk`, and the `control_plane.low_disk` event. |
+| `vmseed/` | Renders a VM's NoCloud seed (APL-930) from `templates/`, verbatim copies of lattice-host's cloud-init templates; `TestTemplatesHavePlaceholders` pins the placeholder set. Keep them identical to lattice-host's. |
+| `unifi/` | UniFi Network client for VM fixed-IP reservations (`Reserve`, `Release`); `New` returns nil when `UNIFI_URL`/`UNIFI_API_KEY` are unset. |
 | `watcher/watcher.go` | Polls registries for mutable-tag re-pushes (digest change) → fires `image.updated` / auto-deploy webhooks. |
 | `partitions/` | Day partitions for `container_logs` and `container_metrics` (APL-120): the partitioning DDL (migration 027's Go hook), the drop/create-ahead maintenance plan retention runs, and the boot-time `retention.unpartitioned` check. See *Log table partitions*. |
 | `retention/retention.go` | Hourly batch purge of old log/metric rows per retention window, including the server metric tables per resolution (1m 30d, 5m 180d, 1h 2y). Also `database_instance_events` (180d) and soft-deleted `database_snapshots` (90d, gated on `active = 0` via `purgeWhere` — a live snapshot row is the only record of where its remote file lives, so purging by age alone would orphan objects on the destination). |
@@ -182,7 +185,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -701,10 +704,18 @@ both together, and tell the other side first). Same envelope as the worker proto
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
 | host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`) |
-| host → API | `host_job_status` | logged as Monitor `server.job_status` (phase 1 has no jobs table) |
+| host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930) |
 | API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
+| API → host | `vm_create` | `{job_id, lattice_vm_id, name, vcpus, ram_mb, disk_gb, image, vswitch, mac, vlan_id?, storage_path?, seed{user_data, meta_data, network_config?}, keep_on_failure?, start_delay_s?}`; steps clone_image → resize_disk → seed_iso → new_vm → configure → start; success detail `{hv_id, vm_name, mac, vhd_path, dir}` |
+| API → host | `vm_start`, `vm_delete`, `vm_seed_detach` | `{job_id, lattice_vm_id}` |
+| API → host | `vm_stop` | `{job_id, lattice_vm_id, timeout_s?, force?}` |
+| API → host | `vm_resize` | `{job_id, lattice_vm_id, vcpus?, ram_mb?, disk_gb?, timeout_s?}` (disks only grow) |
+| API → host | `vm_console` | `{job_id, lattice_vm_id, lines?}` → succeeded detail `{lines[], truncated}` |
 
-Only `host_refresh` is sent in phase 1; the VM/update/licence/reboot types are reserved. A host
+`socket/host_protocol.go` mirrors lattice-host's `protocol/` field for field (note `vcpus` on the
+wire; REST says `vcpu`): change both together, through the lattice-host owner. VM command errors:
+`module_not_writable`, `bad_request`, `vm_not_managed`, `vm_not_found`, `image_not_found`,
+`step_failed`, `vm_busy`. The update/licence/reboot types are still reserved. A host
 refuses a command for a module not in its `writable_modules` with `host_job_status` failed,
 `error: "module_not_writable"`. Every successful store broadcasts `server_updated {server_id, what}`.
 
@@ -766,6 +777,65 @@ replaces the worker's pending `server_updates` rows and upserts `server_update_s
 `worker_id`. Pending rows keep `first_seen_at` across reports (servers too), so "overdue" counts
 from when an update first appeared. `GET /admin/updates` lists every server and worker that has
 reported, with pending, security, critical and reboot-required counts.
+
+### VM provisioning (APL-930)
+
+Lattice creates worker VMs on servers whose host has `hyperv` in `writable_modules` and whose
+`vm_vswitch` is set. Everything is in `routers/vm_service.go` (`VMService`, the process's
+`routers.VMs`), `routers/vm_fit.go` (pure fit math), `query/vms.query.go`, `vmseed/` and `unifi/`.
+Inert until someone plans a VM.
+
+- **Fit** (`FitVM`, table-tested): vCPU budget ⌊LPs × `cpu_overcommit_ratio`⌋ against Σ vCPU of
+  every observed VM (managed or not) plus pending/provisioning Lattice VMs the host does not list
+  yet; RAM strictly total − `ram_reserve_mb` − Σ max(startup, assigned) − pending; disk = free
+  bytes of the reported volume holding `vm_storage_path` − Σ disk of pending VMs (unknown when no
+  path is set). `fits`, `fits_overcommit` (vCPU above LPs, within the ratio) or `no_fit` with
+  `reasons`, `shrink_to` (what would fit, if ≥ 1 vCPU / 2 GB / 20 GB) and the stopped VMs holding
+  RAM. Presets S 2/4 GB/40 GB, M 4/8/80, L 8/24/160 (`GET /admin/vms/presets`).
+- **Plan → create.** `POST /admin/vms/plan` stores a `vm_plans` row (10 min, spec hash) only when
+  it fits; `server_id: "auto"` picks fits before overcommit, then most free RAM, and lists the
+  other servers that fit. `POST /admin/vms {plan_id, reason, ref?}` is idempotent on `plan_id`
+  (returns the same VM; `uq_vms_plan` is the backstop), refuses spec fields that differ from the
+  plan (409 `drift`), an expired plan (410), and re-runs the fit inside a transaction holding
+  `SELECT … FOR UPDATE` on the server row, so two creates cannot both take the last slot. The tx
+  inserts the VM (`pending`, MAC 00:15:5d:xx:xx:xx), a worker record with the VM's name
+  (`lattice-vm-<id>` by default) and `workers.server_id`.
+- **Provisioning** (async after create): revoke the worker's old tokens and mint a normal
+  `worker_tokens` row (lattice-runner has no join subcommand: the seed writes its `.env`); reserve
+  a UniFi fixed IP when configured; render the seed from `vmseed/templates/` (verbatim copies of
+  lattice-host's `images/ubuntu-2404/cloud-init/`, every placeholder JSON-encoded,
+  `instance_id = <name>-<attempt>`); send `vm_create`; status `provisioning`. Never log a rendered
+  seed or the token. Steps land in `vms.steps` (last 100). The runner's first `registration` on
+  that worker marks the VM `online` (IP from the registration when UniFi is off) and sends
+  `vm_seed_detach`. No join within 10 min (`VMJoinTimeout`), or a failed `vm_create`, marks it
+  `failed`, revokes the token, and fetches `vm_console` (200 lines) into `console_tail`, redacted
+  (`RedactConsole`: 48+ hex runs and anything after `WORKER_TOKEN=`).
+- **Actions** (admin): start (stopped), stop `{force?, timeout_s?}`, resize (growth re-fitted under
+  the server lock as a delta; disks never shrink; applied when the host succeeds), retry (failed:
+  `vm_delete` first, since the old seed carries a revoked token, then provisioning with attempt+1),
+  destroy (409 with `data.stacks` while the VM's worker has active stacks; otherwise `vm_delete`,
+  then the worker and its tokens are deactivated and the UniFi client forgotten; `vm_not_found`
+  counts as deleted). Every write is audited (`resource_type: vm`).
+- **Reconcile** (`VMService.Run`, every minute): the join timeout, drift between `vms` and the
+  connected host's observed VMs (`vms.drift`: missing on host, power state, vCPU), orphans (host
+  VMs marked `lattice-vm:<id>` no live VM owns) as `vm_drift`/`vm_orphan` entries in
+  `GET /admin/anomalies`, and purging unused plans older than a day.
+- **Monitor events**: `vm.plan`, `vm.create`, `vm.failed`, `vm.destroy`, plus `vm.joined` and
+  `vm.drift`.
+- **APL-931 (T8) hook:** `VMService.Guard(ctx, actor, op, spec)` runs before every operation;
+  `VMActor` carries the user, the API token id (`middleware.GetAPITokenIDFromContext`) and an
+  `X-Agent-Session` header. Agent scopes, quotas, the kill switch and rate limits go there.
+
+| Env var | Default | |
+|---|---|---|
+| `VM_ORCHESTRATOR_URL` | `wss://lattice-api.appleby.cloud/ws/worker` | the runner URL written into seeds |
+| `VM_SSH_AUTHORIZED_KEYS` | *(none)* | newline/comma-separated keys for the VM's `lattice` user |
+| `UNIFI_URL`, `UNIFI_API_KEY` | *(unset: plain DHCP)* | UniFi OS controller, API key (`X-API-KEY`) |
+| `UNIFI_SITE` | `default` | |
+| `UNIFI_IP_RANGE` | — | `first-last` IPv4 range for fixed IPs; required with UniFi, a bad value disables UniFi (logged) |
+
+All are in `docker-compose.yml`'s lattice-api env with empty defaults; set them in the deployment's
+`.env`.
 
 ### Managed database lifecycle
 
@@ -1493,6 +1563,13 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` `[E]` |
 | PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` `[E]` |
 | GET | `/updates` | `HandleGetFleetUpdates` — fleet Updates page (servers and workers) |
+| GET | `/vms/presets` | `HandleGetVMPresets` |
+| POST | `/vms/plan` | `VMService.HandlePlanVM` `[E]` → `{plan_id, fit, placement, detail, alternatives, spec, expires_at}` (`plan_id` null on `no_fit`) |
+| GET | `/vms` | `HandleListVMs` (`?server_id`, `?status=a,b`, `?include_destroyed=true`) |
+| POST | `/vms` | `VMService.HandleCreateVM` `[A]` `{plan_id, reason, ref?}`; 201, or 200 with the same VM on a repeat |
+| GET | `/vms/{id}` | `HandleGetVM` — status, step, steps, error, drift, redacted console tail |
+| POST | `/vms/{id}/start`, `/stop`, `/resize`, `/retry` | `VMService.Handle*VM` `[A]` |
+| DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]`; 409 `data.stacks` when its worker has stacks |
 
 Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSRF-exempt) and
 `GET /install/host` (the PowerShell installer, rate-limit-exempt like `/install/runner`).
@@ -1974,9 +2051,10 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-120: partitioning DDL, size guard, maintenance, volume report on real MariaDB
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run 'TestMigrate|TestContainerLogVolume' -v ./partitions/ ./query/
-# APL-923/925: Servers schema (030, 031 applied twice), join-token race, metrics rollup, snoozes, fleet updates
+# APL-923/925/930: Servers schema (030-032 applied twice), join-token race, metrics rollup, snoozes,
+# fleet updates, VM plan idempotency, steps, destroy-blocked stacks, plan purge
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
-  go test -tags integration -run 'TestServer|TestUpdates' -v ./query/
+  go test -tags integration -run 'TestServer|TestUpdates|TestVMs' -v ./query/
 docker rm -f lattice-it-db
 ```
 
