@@ -206,6 +206,7 @@ func (h *DeployHandler) HandleDeployStack(w http.ResponseWriter, r *http.Request
 		"stack_name":    stack.Name,
 		"strategy":      stack.DeploymentStrategy,
 		"targeted":      targeted,
+		"prune_stale":   !targeted, // whole stack: the runner may remove containers the spec drops (APL-965)
 		"force":         body.Force,
 		"containers":    containerSpecs,
 		"attempt":       1,

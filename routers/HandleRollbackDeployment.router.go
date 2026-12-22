@@ -190,6 +190,7 @@ func (h *DeployHandler) HandleRollbackDeployment(w http.ResponseWriter, r *http.
 		"containers":    containerSpecs,
 		"rollback":      true,
 		"targeted":      targeted,
+		"prune_stale":   !targeted, // whole stack: the runner may remove containers the spec drops (APL-965)
 		"rollback_of":   targetID,
 		"attempt":       1,
 		"max_retries":   deployMaxRetryCount,

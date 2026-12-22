@@ -279,6 +279,8 @@ This repo follows the global Go standards. Specifics and deviations:
   (`?containers=` ⇒ targeted), rollback (targeted unless its spec names every current stack
   container, via `coversStack`; targeted if the stack can't be read — APL-965) and the deployment
   monitor's retries (`copyPayload` keeps `targeted`). A new sender must decide `targeted` the same way.
+  Full-stack sends also set `"prune_stale": !targeted`: lattice-runner (APL-965) no longer prunes
+  for an untargeted spec that is a strict subset of the running stack unless that flag is set.
 - **Command / entrypoint accept a shell string or a JSON array** (`routers/command.go`). Strings
   are split like a shell by `go-shellwords` (what compose-go uses), so `sh -c "a && b"` keeps
   `a && b` whole; storage is always a JSON array. An unquoted `&&`, `|`, `;`, `<`, `>` is a **400**:
