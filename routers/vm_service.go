@@ -1132,8 +1132,10 @@ func (s *VMService) redoCreate(ctx context.Context, vm *structs.VM) {
 // Destroy deletes a VM, its disk, its worker record and its UniFi
 // reservation. A VM whose worker runs stacks is refused with the stack names.
 func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM) error {
-	if vm.Status == structs.VM_DESTROYED || vm.Status == structs.VM_DESTROYING {
-		return vmErr(409, "the vm is already "+vm.Status)
+	// destroying is allowed again: a vm_delete the host refused (vm_busy)
+	// would otherwise leave the VM stuck.
+	if vm.Status == structs.VM_DESTROYED {
+		return vmErr(409, "the vm is already destroyed")
 	}
 	if vm.WorkerID != nil {
 		stacks, err := query.ActiveStacksOnWorker(db.DB, *vm.WorkerID)
