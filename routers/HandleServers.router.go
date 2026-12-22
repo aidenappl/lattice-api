@@ -68,6 +68,9 @@ type ServerHandler struct {
 	HostHub  *socket.HostHub
 	AdminHub *socket.AdminHub
 	Live     *ServerLiveSamples
+	// Agg folds host_metrics into stored 1-minute rows (APL-925); nil keeps
+	// metrics in memory only.
+	Agg *MetricsAggregator
 }
 
 func serverIDVar(w http.ResponseWriter, r *http.Request) (int, bool) {
@@ -408,6 +411,9 @@ func (h *ServerHandler) HandleDeleteServer(w http.ResponseWriter, r *http.Reques
 	}
 	h.HostHub.Disconnect(id, "server deleted")
 	h.Live.Delete(id)
+	if h.Agg != nil {
+		h.Agg.Drop(id)
+	}
 	logAudit(r, "delete", "server", &id, nil)
 	h.AdminHub.BroadcastJSON(map[string]any{"type": "server_updated", "server_id": id, "deleted": true})
 	responder.New(w, nil, "server deleted")

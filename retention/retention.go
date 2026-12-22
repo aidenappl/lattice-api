@@ -56,6 +56,16 @@ func run(ctx context.Context, db *sql.DB) {
 	// Worker metrics: keep 30 days
 	purge(ctx, db, "worker_metrics", "recorded_at", "30 DAY")
 
+	// Server metrics (APL-925): 1m kept 30 days, 5m 180 days, 1h 2 years,
+	// in each of the host, VM and volume tables.
+	for _, table := range []string{"server_metrics", "server_vm_metrics", "server_volume_metrics"} {
+		purgeWhere(ctx, db, table, "bucket", "30 DAY", "resolution = '1m'")
+		purgeWhere(ctx, db, table, "bucket", "180 DAY", "resolution = '5m'")
+		purgeWhere(ctx, db, table, "bucket", "730 DAY", "resolution = '1h'")
+	}
+	// Expired alert snoozes: keep 30 days for the record.
+	purge(ctx, db, "server_alert_snoozes", "until", "30 DAY")
+
 	// Deployment logs: keep 90 days
 	purge(ctx, db, "deployment_logs", "recorded_at", "90 DAY")
 
