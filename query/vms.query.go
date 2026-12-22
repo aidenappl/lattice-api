@@ -53,10 +53,10 @@ func GetVMByJob(engine db.Queryable, jobID string) (*structs.VM, error) {
 }
 
 // GetJoiningVMByWorker is the not-yet-joined VM bound to a worker: a first
-// registration on its token makes it online. A VM failed by the join timeout
-// still joins if its runner turns up late.
+// registration on its token makes it online. The join timeout revokes the
+// token, so a failed VM cannot join late; retry mints a new one.
 func GetJoiningVMByWorker(engine db.Queryable, workerID int) (*structs.VM, error) {
-	return getVM(engine, "worker_id = ? AND online_at IS NULL AND status IN ('pending','provisioning','failed') ORDER BY id DESC LIMIT 1", workerID)
+	return getVM(engine, "worker_id = ? AND online_at IS NULL AND status IN ('pending','provisioning') ORDER BY id DESC LIMIT 1", workerID)
 }
 
 // ListVMsFilter narrows ListVMs. Destroyed VMs are left out unless asked.
@@ -97,10 +97,11 @@ func ListVMs(engine db.Queryable, f ListVMsFilter) ([]structs.VM, error) {
 	return out, rows.Err()
 }
 
-// InsertVMRequest is a new VM row (status pending).
+// InsertVMRequest is a new VM row (status pending). The name and worker are
+// set by SetVMIdentity once the id is known.
 type InsertVMRequest struct {
-	ServerID, WorkerID, WorkerTokenID int
-	Name, Image, MAC, PlanID          string
+	ServerID                          int
+	Image, MAC, PlanID                string
 	VCPU                              int
 	RAMMB, DiskGB                     int64
 	CreatedByUserID, CreatedByTokenID *int
@@ -108,10 +109,10 @@ type InsertVMRequest struct {
 }
 
 func InsertVM(engine db.Queryable, r InsertVMRequest) (int, error) {
-	res, err := engine.Exec(`INSERT INTO vms (server_id, worker_id, worker_token_id, name, image, vcpu, ram_mb, disk_gb, mac,
+	res, err := engine.Exec(`INSERT INTO vms (server_id, name, image, vcpu, ram_mb, disk_gb, mac,
 		status, created_by_user_id, created_by_token_id, agent_session, reason, ref, plan_id)
-		VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)`,
-		r.ServerID, r.WorkerID, r.WorkerTokenID, r.Name, r.Image, r.VCPU, r.RAMMB, r.DiskGB, r.MAC,
+		VALUES (?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)`,
+		r.ServerID, "pending-"+r.PlanID[:8], r.Image, r.VCPU, r.RAMMB, r.DiskGB, r.MAC,
 		r.CreatedByUserID, r.CreatedByTokenID, r.AgentSession, r.Reason, r.Ref, r.PlanID)
 	if err != nil {
 		return 0, err
@@ -120,10 +121,18 @@ func InsertVM(engine db.Queryable, r InsertVMRequest) (int, error) {
 	return int(id), err
 }
 
-// SetVMName fixes the default name once the id is known.
-func SetVMName(engine db.Queryable, id int, name string) error {
-	_, err := engine.Exec("UPDATE vms SET name = ? WHERE id = ?", name, id)
+// SetVMIdentity sets the name and the worker record the VM becomes.
+func SetVMIdentity(engine db.Queryable, id int, name string, workerID int) error {
+	_, err := engine.Exec("UPDATE vms SET name = ?, worker_id = ? WHERE id = ?", name, workerID, id)
 	return err
+}
+
+// VMNameTaken reports whether a live VM or an active worker uses name.
+func VMNameTaken(engine db.Queryable, name string) (bool, error) {
+	var n int
+	err := engine.QueryRow(`SELECT (SELECT COUNT(*) FROM vms WHERE name = ? AND status <> 'destroyed')
+		+ (SELECT COUNT(*) FROM workers WHERE name = ? AND active = 1)`, name, name).Scan(&n)
+	return n > 0, err
 }
 
 // VMUpdate sets the non-nil fields. ClearX fields set the column to NULL.
