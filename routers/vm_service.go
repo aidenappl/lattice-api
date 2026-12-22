@@ -1194,7 +1194,10 @@ func (s *VMService) redoCreate(ctx context.Context, vm *structs.VM) {
 
 // Destroy deletes a VM, its disk, its worker record and its UniFi
 // reservation. A VM whose worker runs stacks is refused with the stack names.
-func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM) error {
+//
+// reason (DELETE ?reason=) is required from API tokens and recorded on the
+// VM, in the audit row and in the vm.destroy event.
+func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM, reason string) error {
 	// destroying is allowed again: a vm_delete the host refused (vm_busy)
 	// would otherwise leave the VM stuck.
 	if vm.Status == structs.VM_DESTROYED {
@@ -1212,6 +1215,12 @@ func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM) 
 		if len(stacks) > 0 {
 			return &VMError{Status: 409, Message: "the vm's worker still runs stacks; move or delete them first", Data: map[string]any{"stacks": stacks}}
 		}
+	}
+	if reason != "" {
+		if err := query.SetVMDestroyReason(db.DB, vm.ID, reason); err != nil {
+			return err
+		}
+		vm.DestroyReason = &reason
 	}
 	// Never reached the host: nothing to delete there.
 	if vm.JobID == nil && vm.HVID == nil {
@@ -1256,7 +1265,7 @@ func (s *VMService) finishDestroy(ctx context.Context, vm *structs.VM) {
 	now := s.now()
 	u.Status, u.DestroyedAt, u.ClearDrift = &status, &now, true
 	s.update(ctx, vm.ID, u)
-	logger.EventCtx(ctx, logger.LevelInfo, "vm.destroy", "vm", "vm destroyed", logger.F{"vm_id": vm.ID, "server_id": vm.ServerID})
+	logger.EventCtx(ctx, logger.LevelInfo, "vm.destroy", "vm", "vm destroyed", logger.F{"vm_id": vm.ID, "server_id": vm.ServerID, "reason": derefStr(vm.DestroyReason)})
 	s.broadcast(vm.ID)
 }
 

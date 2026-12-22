@@ -1,5 +1,5 @@
 {
-  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline starts disabled: enable each once every server reports the data it needs. Exception: vm.circuit_open (APL-929) is emitted by lattice-api as service lattice-api, at most hourly, and starts enabled. query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
+  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline starts disabled: enable each once every server reports the data it needs. Exceptions: the server.patch.finished outcome rules (APL-931, one per data.status) and vm.circuit_open (APL-929) is emitted by lattice-api as service lattice-api, at most hourly, and starts enabled. query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
   "rules": [
     {
       "name": "lattice-host: Server offline",
@@ -1016,6 +1016,181 @@
       "evaluation_interval_seconds": 3900,
       "for_seconds": 0,
       "cooldown_seconds": 7200,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: server patch run failed_host_unreachable",
+      "event": "server.patch.finished",
+      "description": "A server patch or licence rearm run ended failed_host_unreachable: the host agent did not reconnect within 30 minutes of the reboot. The server may be stuck in boot or updates, or off the network: check its console (iLO/IPMI or Hyper-V host console). Maintenance is left ON on purpose. Run log: GET /admin/servers/operations?status=failed_host_unreachable and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per run (APL-931).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.patch.finished"
+        },
+        {
+          "field": "data.status",
+          "operator": "eq",
+          "value": "failed_host_unreachable"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: server patch run failed_vms_not_back",
+      "event": "server.patch.finished",
+      "description": "A server patch or licence rearm run ended failed_vms_not_back: the host came back but the VMs it stopped (or their workers) did not reconnect within 20 minutes. Check GET /admin/vms?server_id= and each VM's console. Maintenance is left ON. Run log: GET /admin/servers/operations?status=failed_vms_not_back and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per run (APL-931).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.patch.finished"
+        },
+        {
+          "field": "data.status",
+          "operator": "eq",
+          "value": "failed_vms_not_back"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: server patch run interrupted",
+      "event": "server.patch.finished",
+      "description": "A server patch or licence rearm run ended interrupted: lattice-api restarted while the run was in progress, so nobody is driving it. Check the server, its VMs and workers by hand (data.step is where it stopped). Maintenance is left ON. Run log: GET /admin/servers/operations?status=interrupted and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per run (APL-931).",
+      "type": "threshold",
+      "priority": "P1",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.patch.finished"
+        },
+        {
+          "field": "data.status",
+          "operator": "eq",
+          "value": "interrupted"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: server patch run failed",
+      "event": "server.patch.finished",
+      "description": "A server patch or licence rearm run ended failed: a step before or at the reboot failed (VM shutdown, updates_install or licence_rearm, or host_reboot). The VMs the run stopped were started again; maintenance is left on. data.error and data.failed_step say why. Run log: GET /admin/servers/operations?status=failed and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per run (APL-931).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.patch.finished"
+        },
+        {
+          "field": "data.status",
+          "operator": "eq",
+          "value": "failed"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: server patch run failed_blocked",
+      "event": "server.patch.finished",
+      "description": "A server patch or licence rearm run ended failed_blocked: the drain re-check found stacks or managed databases still on the server's workers (a rolling run's later server, or something moved back). Nothing went down and maintenance was turned off; move them and plan again. Run log: GET /admin/servers/operations?status=failed_blocked and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per run (APL-931).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.patch.finished"
+        },
+        {
+          "field": "data.status",
+          "operator": "eq",
+          "value": "failed_blocked"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
       "notification_channel_ids": [
         "887626ec-a696-4fe1-9ce0-699d3238db54"
       ],

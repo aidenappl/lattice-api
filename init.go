@@ -207,6 +207,10 @@ func initApp() *appContext {
 	serverHandler.VMs = vmService
 	routers.VMs = vmService
 	vmService.Run(context.Background())
+	// APL-931: patch and rearm runs. A restart interrupts any that were
+	// running (maintenance stays on, P1 event).
+	serverHandler.Ops = &routers.ServerOps{HostHub: hostHub, WorkerHub: workerHub, VMs: vmService}
+	serverHandler.Ops.Recover(context.Background())
 	hostHandler := socket.NewHostHandler(hostHub)
 	hostHandler.AuthFunc = middleware.HostTokenAuth
 	hostHandler.ClientIP = middleware.ClientIP

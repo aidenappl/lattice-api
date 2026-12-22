@@ -180,6 +180,16 @@ func main() {
 	admin.HandleFunc("/servers/{id:[0-9]+}/snoozes/{snooze_id:[0-9]+}", middleware.RequireSessionEditor(routers.HandleDeleteServerSnooze)).Methods(http.MethodDelete)
 	admin.HandleFunc("/servers/{id:[0-9]+}/maintenance", middleware.RequireSessionEditor(app.serverHandler.HandleSetServerMaintenance)).Methods(http.MethodPut, http.MethodDelete)
 	admin.HandleFunc("/updates", routers.HandleGetFleetUpdates).Methods(http.MethodGet)
+	// APL-931: patch and licence rearm. Plans and runs are session admin
+	// only: no API token (so no agent or MCP tool) patches or reboots a host.
+	admin.HandleFunc("/servers/operations", routers.HandleListServerOperations).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/operations/{op_id:[0-9]+}", routers.HandleGetServerOperation).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/patch/plan", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandlePlanRollingPatch)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/patch", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandleRunRollingPatch)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}/patch/plan", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandlePlanPatch)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}/patch", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandleRunPatch)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}/rearm/plan", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandlePlanRearm)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}/rearm", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandleRunRearm)).Methods(http.MethodPost)
 	// APL-929: agent VM controls. Writes are session-admin only: no API
 	// token (so no agent) can widen its own allowance.
 	admin.HandleFunc("/settings/vm-agent-provisioning", middleware.RequireAdmin(routers.HandleGetAgentProvisioning)).Methods(http.MethodGet)

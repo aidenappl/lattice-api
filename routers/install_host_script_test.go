@@ -34,6 +34,41 @@ func TestInstallHostScriptContract(t *testing.T) {
 			t.Errorf("install/host.ps1 is missing %q", want)
 		}
 	}
+	// Sterling (APL-931): /T with /inheritance:r left join's files with an
+	// empty DACL. The ACL goes on the directory; the files reset to inherit;
+	// the installer checks the service stays up.
+	for _, line := range strings.Split(script, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "/inheritance:r") && strings.Contains(line, " /T") {
+			t.Errorf("install/host.ps1 applies /inheritance:r recursively (/T): %s", strings.TrimSpace(line))
+		}
+	}
+	for _, want := range []string{`"$DataDir\*" /reset /T`, "Get-Service -Name 'LatticeHost'", "-ne 'Running'"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install/host.ps1 is missing %q", want)
+		}
+	}
+	if strings.Index(script, "/reset /T") > strings.Index(script, "service start") {
+		t.Error("install/host.ps1 must reset the files' ACLs before starting the service")
+	}
+	// Domain controllers (Waterfall): LocalSystem, no local groups, no
+	// LatticeHost ACE; everything else keeps the virtual account.
+	for _, want := range []string{
+		"(Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4",
+		"service install --no-start --account LocalSystem",
+		"sc.exe config LatticeHost obj= LocalSystem",
+		"if (-not $IsDomainController) { $Grants += \"${ServiceAccount}:(OI)(CI)M\" }",
+		"domain controller: the agent runs as LocalSystem",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install/host.ps1 is missing the domain-controller path %q", want)
+		}
+	}
+	if strings.Index(script, "$IsDomainController = ") > strings.Index(script, "service install") {
+		t.Error("install/host.ps1 must detect a domain controller before installing the service")
+	}
+	if !strings.Contains(script, "if ($IsDomainController) {\n    # LocalSystem already reads") {
+		t.Error("install/host.ps1 must skip the local-group step on a domain controller")
+	}
 	if strings.Contains(script, "api.github.com") {
 		t.Error("install/host.ps1 must not call the GitHub API (unauthenticated rate limit)")
 	}
