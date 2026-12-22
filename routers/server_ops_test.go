@@ -11,7 +11,6 @@ import (
 	"github.com/aidenappl/lattice-api/structs"
 )
 
-
 // planFixture: server 1 runs VM 10 (worker 100, online); worker 101 is bound
 // to the server directly; workers 200 (server 2) and 300 (server 3) are
 // elsewhere; one unmanaged VM is running.
