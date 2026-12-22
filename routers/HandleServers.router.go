@@ -74,6 +74,9 @@ type ServerHandler struct {
 	// VMs applies host_job_status reports for VM jobs (APL-930); nil only
 	// logs them.
 	VMs *VMService
+	// Ops runs patch and rearm operations (APL-931); it takes their
+	// host_job_status reports.
+	Ops *ServerOps
 }
 
 func serverIDVar(w http.ResponseWriter, r *http.Request) (int, bool) {

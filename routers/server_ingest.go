@@ -236,7 +236,9 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 		}
 		// VM jobs (APL-930) drive their VM's status; every job status is
 		// also logged.
-		if h.VMs != nil {
+		// Patch/rearm jobs (APL-931) go to their run.
+		opJob := h.Ops != nil && h.Ops.OnJobStatus(j)
+		if !opJob && h.VMs != nil {
 			h.VMs.OnJobStatus(ctx, serverID, j)
 		}
 		level := logger.LevelInfo
