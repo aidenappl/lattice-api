@@ -360,16 +360,25 @@ func ListServerHealthChecks(engine db.Queryable, serverID int) ([]structs.Server
 // replaces the previous pending set; history rows are inserted once (keyed by
 // update id + installed_at) as installed or failed.
 func ReplaceServerUpdates(engine db.Queryable, serverID int, source string, pending, history []structs.ServerUpdate) error {
+	firstSeen, err := pendingFirstSeen(engine, "server_id", serverID)
+	if err != nil {
+		return err
+	}
 	if _, err := serverExec(engine, sq.Delete("server_updates").
 		Where(sq.Eq{"server_id": serverID, "state": structs.UPDATE_STATE_PENDING})); err != nil {
 		return err
 	}
 	if len(pending) > 0 {
+		now := time.Now().UTC()
 		q := sq.Insert("server_updates").Columns("server_id", "source", "update_id", "title", "classification",
-			"severity", "size_bytes", "released_at", "reboot_required", "state")
+			"severity", "size_bytes", "released_at", "reboot_required", "state", "first_seen_at")
 		for _, u := range pending {
+			fs, ok := firstSeen[u.UpdateID]
+			if !ok {
+				fs = now
+			}
 			q = q.Values(serverID, source, u.UpdateID, u.Title, u.Classification, u.Severity, u.SizeBytes,
-				u.ReleasedAt, u.RebootRequired, structs.UPDATE_STATE_PENDING)
+				u.ReleasedAt, u.RebootRequired, structs.UPDATE_STATE_PENDING, fs)
 		}
 		if _, err := serverExec(engine, q); err != nil {
 			return err

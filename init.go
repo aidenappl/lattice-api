@@ -180,7 +180,14 @@ func initApp() *appContext {
 	// Servers (APL-923): lattice-host agents on /ws/host. Inert until a host
 	// enrols.
 	hostHub := socket.NewHostHub()
-	serverHandler := &routers.ServerHandler{HostHub: hostHub, AdminHub: adminHub, Live: routers.NewServerLiveSamples()}
+	serverHandler := &routers.ServerHandler{HostHub: hostHub, AdminHub: adminHub, Live: routers.NewServerLiveSamples(),
+		Agg: routers.NewMetricsAggregator()}
+	// APL-925: stores metrics, rolls them up and emits server alert
+	// conditions to Monitor (service lattice-host) once a minute. Idle until a
+	// server enrols or a worker reports updates.
+	(&routers.ServerAlertLoop{Handler: serverHandler, Sink: &routers.MonitorSink{
+		URL: env.MonitorIngestURL, APIKey: env.MonitorAPIKey, Env: env.MonitorEnv,
+	}}).Start(context.Background())
 	hostHandler := socket.NewHostHandler(hostHub)
 	hostHandler.AuthFunc = middleware.HostTokenAuth
 	hostHandler.ClientIP = middleware.ClientIP

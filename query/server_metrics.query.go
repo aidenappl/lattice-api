@@ -341,27 +341,8 @@ func SetServerMaintenance(engine db.Queryable, serverID int, until *time.Time) e
 // worker's previous pending rows. first_seen_at is kept for a package that
 // stays pending, so "overdue" counts from when it first appeared.
 func ReplaceWorkerUpdates(engine db.Queryable, workerID int, source string, pending []structs.ServerUpdate) error {
-	qStr, args, err := sq.Select("update_id", "first_seen_at").From("server_updates").
-		Where(sq.Eq{"worker_id": workerID, "state": structs.UPDATE_STATE_PENDING}).ToSql()
+	firstSeen, err := pendingFirstSeen(engine, "worker_id", workerID)
 	if err != nil {
-		return err
-	}
-	rows, err := engine.Query(qStr, args...)
-	if err != nil {
-		return fmt.Errorf("failed to read pending updates: %w", err)
-	}
-	firstSeen := map[string]time.Time{}
-	for rows.Next() {
-		var id string
-		var t time.Time
-		if err := rows.Scan(&id, &t); err != nil {
-			rows.Close()
-			return err
-		}
-		firstSeen[id] = t
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	if _, err := serverExec(engine, sq.Delete("server_updates").
@@ -389,8 +370,8 @@ func UpsertWorkerUpdateStatus(engine db.Queryable, workerID int, st structs.Serv
 	_, err := serverExec(engine, sq.Insert("server_update_status").Columns("worker_id", "checked_at", "check_ok",
 		"check_error", "reboot_pending", "reboot_pending_since", "last_upgrade_at").
 		Values(workerID, st.CheckedAt, st.CheckOK, st.CheckError, st.RebootPending, st.RebootPendingSince, st.LastUpgradeAt).
-		Suffix("ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at), check_ok = VALUES(check_ok), " +
-			"check_error = VALUES(check_error), reboot_pending = VALUES(reboot_pending), " +
+		Suffix("ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at), check_ok = VALUES(check_ok), "+
+			"check_error = VALUES(check_error), reboot_pending = VALUES(reboot_pending), "+
 			"reboot_pending_since = VALUES(reboot_pending_since), last_upgrade_at = VALUES(last_upgrade_at)"))
 	return err
 }
@@ -448,6 +429,85 @@ func ListWorkerAlertSnoozes(engine db.Queryable, now time.Time) (map[string]bool
 			return nil, err
 		}
 		out[fmt.Sprintf("%d/%s", id, ev)] = true
+	}
+	return out, rows.Err()
+}
+
+// pendingFirstSeen maps each pending update of one server or worker (owner
+// is "server_id" or "worker_id") to when it was first seen, so a report that
+// replaces the pending set keeps the age of updates still outstanding.
+func pendingFirstSeen(engine db.Queryable, owner string, id int) (map[string]time.Time, error) {
+	qStr, args, err := sq.Select("update_id", "first_seen_at").From("server_updates").
+		Where(sq.Eq{owner: id, "state": structs.UPDATE_STATE_PENDING}).ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := engine.Query(qStr, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read pending updates: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var u string
+		var t time.Time
+		if err := rows.Scan(&u, &t); err != nil {
+			return nil, err
+		}
+		out[u] = t
+	}
+	return out, rows.Err()
+}
+
+// FleetUpdateRow is one server or worker on the fleet Updates page.
+type FleetUpdateRow struct {
+	Kind               string     `json:"kind"` // server | worker
+	ID                 int        `json:"id"`
+	Name               string     `json:"name"`
+	CheckedAt          *time.Time `json:"checked_at"`
+	CheckOK            bool       `json:"check_ok"`
+	CheckError         *string    `json:"check_error"`
+	RebootPending      bool       `json:"reboot_pending"`
+	RebootPendingSince *time.Time `json:"reboot_pending_since"`
+	LastUpgradeAt      *time.Time `json:"last_upgrade_at"`
+	Pending            int        `json:"pending"`
+	SecurityPending    int        `json:"security_pending"`
+	CriticalPending    int        `json:"critical_pending"`
+	RebootRequired     int        `json:"reboot_required"`
+}
+
+// ListFleetUpdates returns every active server and worker that has reported
+// an update check, servers first.
+func ListFleetUpdates(engine db.Queryable) ([]FleetUpdateRow, error) {
+	const counts = `COUNT(u.id),
+		COALESCE(SUM(LOWER(u.classification) LIKE '%security%'), 0),
+		COALESCE(SUM(LOWER(u.classification) LIKE '%critical%' OR LOWER(u.severity) = 'critical'), 0),
+		COALESCE(SUM(u.reboot_required), 0)`
+	q := fmt.Sprintf(`SELECT 'server', s.id, s.name, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
+			st.reboot_pending_since, st.last_upgrade_at, %[1]s
+		FROM server_update_status st JOIN servers s ON s.id = st.server_id AND s.active = 1
+		LEFT JOIN server_updates u ON u.server_id = s.id AND u.state = 'pending'
+		GROUP BY s.id, s.name, st.id
+		UNION ALL
+		SELECT 'worker', w.id, w.name, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
+			st.reboot_pending_since, st.last_upgrade_at, %[1]s
+		FROM server_update_status st JOIN workers w ON w.id = st.worker_id AND w.active = 1
+		LEFT JOIN server_updates u ON u.worker_id = w.id AND u.state = 'pending'
+		GROUP BY w.id, w.name, st.id
+		ORDER BY 1 DESC, 3`, counts)
+	rows, err := engine.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list fleet updates: %w", err)
+	}
+	defer rows.Close()
+	out := []FleetUpdateRow{}
+	for rows.Next() {
+		var r FleetUpdateRow
+		if err := rows.Scan(&r.Kind, &r.ID, &r.Name, &r.CheckedAt, &r.CheckOK, &r.CheckError, &r.RebootPending,
+			&r.RebootPendingSince, &r.LastUpgradeAt, &r.Pending, &r.SecurityPending, &r.CriticalPending, &r.RebootRequired); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

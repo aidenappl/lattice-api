@@ -163,6 +163,11 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 			return err
 		}
 		h.Live.Set(serverID, m)
+		if h.Agg != nil {
+			if done := h.Agg.Add(serverID, m, now); done != nil {
+				writeMinute(ctx, *done)
+			}
+		}
 		h.AdminHub.BroadcastFilteredJSON(map[string]any{"type": "server_metrics", "server_id": serverID, "payload": m},
 			[]string{"server:" + strconv.Itoa(serverID)})
 
