@@ -272,6 +272,13 @@ This repo follows the global Go standards. Specifics and deviations:
   aliases fail the deploy; other unreadable fields are skipped (error log, or warn on rollback).
   `TestSpecBuilderSameSpecForEveryPath` pins it. Single-container recreates
   (`recreateContainerPayload`) send only image/tag/auth — the runner rebuilds from `docker inspect`.
+- **A subset deploy must say `"targeted": true`.** The runner treats an untargeted `MsgDeploy` as
+  the whole stack and removes every labelled stack container missing from the spec
+  (`cleanupStaleContainers`); a subset sent untargeted deleted geo-api and Photon (APL-961). The
+  four `MsgDeploy` senders: dashboard deploy (`container_ids` ⇒ targeted), token deploy
+  (`?containers=` ⇒ targeted), rollback (targeted unless its spec names every current stack
+  container, via `coversStack`; targeted if the stack can't be read — APL-965) and the deployment
+  monitor's retries (`copyPayload` keeps `targeted`). A new sender must decide `targeted` the same way.
 - **Command / entrypoint accept a shell string or a JSON array** (`routers/command.go`). Strings
   are split like a shell by `go-shellwords` (what compose-go uses), so `sh -c "a && b"` keeps
   `a && b` whole; storage is always a JSON array. An unquoted `&&`, `|`, `;`, `<`, `>` is a **400**:
