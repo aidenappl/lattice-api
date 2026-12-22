@@ -335,7 +335,14 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 					})
 				}
 			}
-			safeGo("container-sync", func() { handleContainerSync(msg.Payload) })
+			safeGo("container-sync", func() {
+				// A missing container back on the worker (redeploy,
+				// recreate): rescan now so missing_container clears within
+				// seconds rather than at the next 5-minute scan (APL-963).
+				if handleContainerSync(msg.Payload) {
+					scanner.RequestScan()
+				}
+			})
 
 		case socket.MsgContainerInventory:
 			// The worker's complete container list (APL-963). It feeds the
@@ -345,8 +352,9 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			if names, ok := parseInventoryNames(msg.Payload); ok {
 				scanner.UpdateWorkerInventory(session.WorkerID, names)
 				workerID := session.WorkerID
+				busy := parseInventoryBusy(msg.Payload)
 				safeGo("container-inventory", func() {
-					if handleContainerInventory(ctx, workerID, names) {
+					if handleContainerInventory(ctx, workerID, names, busy) {
 						scanner.RequestScan()
 					}
 				})

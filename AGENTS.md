@@ -304,10 +304,17 @@ This repo follows the global Go standards. Specifics and deviations:
   `running`/`healthy` for good (geo-api-1/2, photon-blue/green on 2026-12-22). The runner now sends,
   each heartbeat, the full list of container names on the host (any state, canonical).
   `handleContainerInventory` marks a stack container on that worker `missing` (health `none`) once
-  it has been `running`/`restarting`/`paused` and absent from **two consecutive** inventories (rides
-  out a blue-green swap), then calls `scanner.RequestScan()` so `/anomalies` reports a
-  `missing_container` within seconds. The next `container_sync` for it (redeploy/recreate) overwrites
-  `missing`. Runners older than this send no inventory, and nothing changes for them.
+  it has been `running`/`restarting`/`paused` and absent from **two consecutive** inventories
+  (`HEARTBEAT_INTERVAL`, 10 s by default, so 10–20 s), then calls `scanner.RequestScan()` so
+  `/anomalies` reports a `missing_container` within seconds. Deploys never count: a container is
+  skipped (its count reset) while it is in the inventory's `busy_containers` (a runner recreate is
+  swapping it), while its stack is in `busy_stacks` (the runner has a deployment of that stack in
+  progress), or while lattice-api has the stack in status `deploying`; if the stacks can't be read
+  the whole inventory is skipped. Recreate temp names (`geo-api-1-ltcf6mxqa`) are canonicalised by the
+  runner. **Recovery:** the next `container_sync` for it (redeploy/recreate, ≤ one heartbeat)
+  overwrites `missing` (stamping `started_at`), and `handleContainerSync` reports the recovery so the
+  scanner rescans and the anomaly clears at once. Runners older than this send no inventory, and
+  nothing changes for them.
 - **`containers.started_at` has three writers** (APL-672): a `container_status` action (`start`,
   `restart`, `recreate`, `unpause`), a `container_sync` transition from non-running to `running`, and
   **deployment completion** (`deploymentCompletionContainerUpdate`: a `deployed` stamps every
