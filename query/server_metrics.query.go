@@ -477,19 +477,20 @@ type FleetUpdateRow struct {
 }
 
 // ListFleetUpdates returns every active server and worker that has reported
-// an update check, servers first.
+// an update check, servers first. Names are converted to one collation:
+// workers predates servers and its collation may differ, which UNION refuses.
 func ListFleetUpdates(engine db.Queryable) ([]FleetUpdateRow, error) {
 	const counts = `COUNT(u.id),
 		COALESCE(SUM(LOWER(u.classification) LIKE '%security%'), 0),
 		COALESCE(SUM(LOWER(u.classification) LIKE '%critical%' OR LOWER(u.severity) = 'critical'), 0),
 		COALESCE(SUM(u.reboot_required), 0)`
-	q := fmt.Sprintf(`SELECT 'server', s.id, s.name, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
+	q := fmt.Sprintf(`SELECT 'server', s.id, CONVERT(s.name USING utf8mb4) COLLATE utf8mb4_unicode_ci, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
 			st.reboot_pending_since, st.last_upgrade_at, %[1]s
 		FROM server_update_status st JOIN servers s ON s.id = st.server_id AND s.active = 1
 		LEFT JOIN server_updates u ON u.server_id = s.id AND u.state = 'pending'
 		GROUP BY s.id, s.name, st.id
 		UNION ALL
-		SELECT 'worker', w.id, w.name, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
+		SELECT 'worker', w.id, CONVERT(w.name USING utf8mb4) COLLATE utf8mb4_unicode_ci, st.checked_at, st.check_ok, st.check_error, st.reboot_pending,
 			st.reboot_pending_since, st.last_upgrade_at, %[1]s
 		FROM server_update_status st JOIN workers w ON w.id = st.worker_id AND w.active = 1
 		LEFT JOIN server_updates u ON u.worker_id = w.id AND u.state = 'pending'
