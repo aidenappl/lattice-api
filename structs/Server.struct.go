@@ -111,6 +111,7 @@ type ServerUpdateStatus struct {
 	RebootReasons      json.RawMessage `json:"reboot_reasons"`
 	Licence            json.RawMessage `json:"licence"`
 	Defender           json.RawMessage `json:"defender"`
+	LastUpgradeAt      *time.Time      `json:"last_upgrade_at"`
 	UpdatedAt          time.Time       `json:"updated_at"`
 }
 

@@ -52,7 +52,7 @@ func scanServer(row scanner) (*structs.Server, error) {
 	return &s, nil
 }
 
-func exec(engine db.Queryable, b sq.Sqlizer) (int64, error) {
+func serverExec(engine db.Queryable, b sq.Sqlizer) (int64, error) {
 	qStr, args, err := b.ToSql()
 	if err != nil {
 		return 0, fmt.Errorf("failed to build sql query: %w", err)
@@ -121,7 +121,7 @@ func nilIfEmpty(s string) any {
 }
 
 func CreateServer(engine db.Queryable, req CreateServerRequest) (int, error) {
-	id, err := exec(engine, sq.Insert("servers").
+	id, err := serverExec(engine, sq.Insert("servers").
 		Columns("name", "hostname", "os_family", "os_version", "hypervisor", "agent_version").
 		Values(req.Name, req.Hostname, nilIfEmpty(req.OSFamily), nilIfEmpty(req.OSVersion), nilIfEmpty(req.Hypervisor), nilIfEmpty(req.AgentVersion)))
 	return int(id), err
@@ -159,7 +159,7 @@ func UpdateServer(engine db.Queryable, id int, req UpdateServerRequest) error {
 	if n == 0 {
 		return ErrNoChanges
 	}
-	_, err := exec(engine, q)
+	_, err := serverExec(engine, q)
 	return err
 }
 
@@ -182,7 +182,7 @@ func RegisterServer(engine db.Queryable, id int, reg ServerRegistration) error {
 	if strings.TrimSpace(reg.Hostname) != "" {
 		q = q.Set("hostname", reg.Hostname)
 	}
-	_, err := exec(engine, q)
+	_, err := serverExec(engine, q)
 	return err
 }
 
@@ -195,18 +195,18 @@ func nonNil(s []string) []string {
 
 // SetServerStatus marks a server online/offline and stamps last_seen_at.
 func SetServerStatus(engine db.Queryable, id int, status string) error {
-	_, err := exec(engine, sq.Update("servers").Where(sq.Eq{"id": id}).
+	_, err := serverExec(engine, sq.Update("servers").Where(sq.Eq{"id": id}).
 		Set("status", status).Set("last_seen_at", sq.Expr("UTC_TIMESTAMP()")))
 	return err
 }
 
 // DeleteServer soft-deletes a server and revokes its host tokens.
 func DeleteServer(engine db.Queryable, id int) error {
-	if _, err := exec(engine, sq.Update("servers").Where(sq.Eq{"id": id}).
+	if _, err := serverExec(engine, sq.Update("servers").Where(sq.Eq{"id": id}).
 		Set("active", false).Set("status", structs.SERVER_STATUS_OFFLINE)); err != nil {
 		return err
 	}
-	_, err := exec(engine, sq.Update("host_tokens").Where(sq.Eq{"server_id": id, "active": true}).
+	_, err := serverExec(engine, sq.Update("host_tokens").Where(sq.Eq{"server_id": id, "active": true}).
 		Set("active", false).Set("revoked_at", sq.Expr("UTC_TIMESTAMP()")))
 	return err
 }
@@ -214,7 +214,7 @@ func DeleteServer(engine db.Queryable, id int) error {
 // ---- Tokens ----
 
 func CreateHostJoinToken(engine db.Queryable, hash string, createdBy *int, expiresAt time.Time) error {
-	_, err := exec(engine, sq.Insert("host_join_tokens").Columns("token_hash", "created_by", "expires_at").
+	_, err := serverExec(engine, sq.Insert("host_join_tokens").Columns("token_hash", "created_by", "expires_at").
 		Values(hash, createdBy, expiresAt.UTC()))
 	return err
 }
@@ -223,7 +223,7 @@ func CreateHostJoinToken(engine db.Queryable, hash string, createdBy *int, expir
 // serverID, atomically. It reports false when the token is unknown, used or
 // expired.
 func ConsumeHostJoinToken(engine db.Queryable, hash string, serverID int, now time.Time) (bool, error) {
-	n, err := exec(engine, sq.Update("host_join_tokens").
+	n, err := serverExec(engine, sq.Update("host_join_tokens").
 		Set("used_at", now.UTC()).Set("server_id", serverID).
 		Where(sq.Eq{"token_hash": hash, "used_at": nil}).Where(sq.Gt{"expires_at": now.UTC()}))
 	return n == 1, err
@@ -245,7 +245,7 @@ func HostJoinTokenUsable(engine db.Queryable, hash string, now time.Time) (bool,
 }
 
 func CreateHostToken(engine db.Queryable, serverID int, hash string) error {
-	_, err := exec(engine, sq.Insert("host_tokens").Columns("server_id", "token_hash").Values(serverID, hash))
+	_, err := serverExec(engine, sq.Insert("host_tokens").Columns("server_id", "token_hash").Values(serverID, hash))
 	return err
 }
 
@@ -269,14 +269,14 @@ func GetActiveHostTokenByHash(engine db.Queryable, hash string) (*structs.HostTo
 }
 
 func TouchHostToken(engine db.Queryable, id int) error {
-	_, err := exec(engine, sq.Update("host_tokens").Where(sq.Eq{"id": id}).Set("last_used_at", sq.Expr("UTC_TIMESTAMP()")))
+	_, err := serverExec(engine, sq.Update("host_tokens").Where(sq.Eq{"id": id}).Set("last_used_at", sq.Expr("UTC_TIMESTAMP()")))
 	return err
 }
 
 // ---- Snapshots (inventory, capacity) ----
 
 func upsertSnapshot(engine db.Queryable, table string, serverID int, data json.RawMessage, at time.Time) error {
-	_, err := exec(engine, sq.Insert(table).Columns("server_id", "data", "collected_at").
+	_, err := serverExec(engine, sq.Insert(table).Columns("server_id", "data", "collected_at").
 		Values(serverID, string(data), at.UTC()).
 		Suffix("ON DUPLICATE KEY UPDATE data = VALUES(data), collected_at = VALUES(collected_at)"))
 	return err
@@ -325,7 +325,7 @@ func UpsertServerHealthChecks(engine db.Queryable, serverID int, checks []struct
 	for _, c := range checks {
 		q = q.Values(serverID, c.Key, c.Status, c.Summary, jsonArg(c.Evidence), c.ObservedAt.UTC())
 	}
-	_, err := exec(engine, q.Suffix("ON DUPLICATE KEY UPDATE status = VALUES(status), summary = VALUES(summary), "+
+	_, err := serverExec(engine, q.Suffix("ON DUPLICATE KEY UPDATE status = VALUES(status), summary = VALUES(summary), "+
 		"evidence = VALUES(evidence), observed_at = VALUES(observed_at)"))
 	return err
 }
@@ -360,7 +360,7 @@ func ListServerHealthChecks(engine db.Queryable, serverID int) ([]structs.Server
 // replaces the previous pending set; history rows are inserted once (keyed by
 // update id + installed_at) as installed or failed.
 func ReplaceServerUpdates(engine db.Queryable, serverID int, source string, pending, history []structs.ServerUpdate) error {
-	if _, err := exec(engine, sq.Delete("server_updates").
+	if _, err := serverExec(engine, sq.Delete("server_updates").
 		Where(sq.Eq{"server_id": serverID, "state": structs.UPDATE_STATE_PENDING})); err != nil {
 		return err
 	}
@@ -371,7 +371,7 @@ func ReplaceServerUpdates(engine db.Queryable, serverID int, source string, pend
 			q = q.Values(serverID, source, u.UpdateID, u.Title, u.Classification, u.Severity, u.SizeBytes,
 				u.ReleasedAt, u.RebootRequired, structs.UPDATE_STATE_PENDING)
 		}
-		if _, err := exec(engine, q); err != nil {
+		if _, err := serverExec(engine, q); err != nil {
 			return err
 		}
 	}
@@ -389,7 +389,7 @@ func ReplaceServerUpdates(engine db.Queryable, serverID int, source string, pend
 		if n > 0 {
 			continue
 		}
-		if _, err := exec(engine, sq.Insert("server_updates").Columns("server_id", "source", "update_id", "title",
+		if _, err := serverExec(engine, sq.Insert("server_updates").Columns("server_id", "source", "update_id", "title",
 			"state", "hresult", "installed_at").
 			Values(serverID, source, h.UpdateID, h.Title, h.State, h.HResult, h.InstalledAt)); err != nil {
 			return err
@@ -427,7 +427,7 @@ func ListServerUpdates(engine db.Queryable, serverID int) ([]structs.ServerUpdat
 }
 
 func UpsertServerUpdateStatus(engine db.Queryable, serverID int, st structs.ServerUpdateStatus) error {
-	_, err := exec(engine, sq.Insert("server_update_status").Columns("server_id", "checked_at", "check_ok",
+	_, err := serverExec(engine, sq.Insert("server_update_status").Columns("server_id", "checked_at", "check_ok",
 		"check_error", "reboot_pending", "reboot_pending_since", "reboot_reasons", "licence", "defender").
 		Values(serverID, st.CheckedAt, st.CheckOK, st.CheckError, st.RebootPending, st.RebootPendingSince,
 			jsonArg(st.RebootReasons), jsonArg(st.Licence), jsonArg(st.Defender)).
@@ -462,7 +462,7 @@ func GetServerUpdateStatus(engine db.Queryable, serverID int) (*structs.ServerUp
 
 // ReplaceServerVMs replaces a server's observed VM list with vms.
 func ReplaceServerVMs(engine db.Queryable, serverID int, vms []structs.ServerVM, at time.Time) error {
-	if _, err := exec(engine, sq.Delete("server_vms_observed").Where(sq.Eq{"server_id": serverID})); err != nil {
+	if _, err := serverExec(engine, sq.Delete("server_vms_observed").Where(sq.Eq{"server_id": serverID})); err != nil {
 		return err
 	}
 	if len(vms) == 0 {
@@ -473,7 +473,7 @@ func ReplaceServerVMs(engine db.Queryable, serverID int, vms []structs.ServerVM,
 	for _, v := range vms {
 		q = q.Values(serverID, v.HVID, v.Name, v.State, v.VCPUs, v.StartupMB, v.AssignedMB, v.LatticeVMID, v.Managed, at.UTC())
 	}
-	_, err := exec(engine, q)
+	_, err := serverExec(engine, q)
 	return err
 }
 
