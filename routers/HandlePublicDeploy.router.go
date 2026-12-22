@@ -68,6 +68,16 @@ func selectContainers(all []structs.Container, param string) ([]structs.Containe
 	return out, nil
 }
 
+// targetedDeploy reports whether ?containers= narrowed the deployment to a
+// subset. The worker must be told (payload "targeted"): an untargeted deploy
+// removes every stack container that isn't in its spec as stale
+// (lattice-runner deploy/executor.go cleanupStaleContainers), so a subset sent
+// untargeted deletes the rest of the stack. That took geo-api and Photon down
+// on 2026-12-22 (APL-961).
+func targetedDeploy(param string) bool {
+	return strings.TrimSpace(param) != ""
+}
+
 // HandlePublicDeploy deploys the token's stack: every container, or the
 // ?containers= subset (in that order), as a recorded deployment on the
 // stack's strategy; or recreates one ?container= by name (unrecorded).
@@ -133,6 +143,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 		responder.QueryError(w, err, "failed to list containers")
 		return
 	}
+	targeted := targetedDeploy(r.URL.Query().Get("containers"))
 	selected, selErr := selectContainers(*all, r.URL.Query().Get("containers"))
 	if selErr != nil {
 		responder.SendError(w, http.StatusBadRequest, selErr.Error())
@@ -230,7 +241,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 	writeDeploymentLog(r.Context(), query.CreateDeploymentLogRequest{
 		DeploymentID: deployment.ID,
 		Level:        "info",
-		Message:      fmt.Sprintf("Deployment initiated by deploy token %q for stack '%s' (strategy=%s, containers=%d)", dt.Name, stack.Name, stack.DeploymentStrategy, len(*containers)),
+		Message:      fmt.Sprintf("Deployment initiated by deploy token %q for stack '%s' (strategy=%s, containers=%d, targeted=%v)", dt.Name, stack.Name, stack.DeploymentStrategy, len(*containers), targeted),
 	})
 
 	// Send deploy command to worker
@@ -238,6 +249,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 		"deployment_id": deployment.ID,
 		"stack_name":    stack.Name,
 		"strategy":      stack.DeploymentStrategy,
+		"targeted":      targeted,
 		"containers":    containerSpecs,
 		"attempt":       1,
 		"max_retries":   deployMaxRetryCount,

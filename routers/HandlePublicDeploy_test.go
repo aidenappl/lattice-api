@@ -7,6 +7,21 @@ import (
 	"github.com/aidenappl/lattice-api/structs"
 )
 
+// A ?containers= subset must reach the worker as targeted, or the worker
+// removes the rest of the stack as stale (APL-961, 2026-12-22 outage).
+func TestTargetedDeploy(t *testing.T) {
+	for param, want := range map[string]bool{
+		"":                    false,
+		"  ":                  false,
+		"geo-updater":         true,
+		"geo-api-1,geo-api-2": true,
+	} {
+		if got := targetedDeploy(param); got != want {
+			t.Errorf("targetedDeploy(%q) = %v, want %v", param, got, want)
+		}
+	}
+}
+
 func TestSelectContainers(t *testing.T) {
 	all := []structs.Container{{ID: 1, Name: "geo-api-1"}, {ID: 2, Name: "geo-api-2"}, {ID: 3, Name: "geo-updater"}}
 	names := func(cs []structs.Container) string {
