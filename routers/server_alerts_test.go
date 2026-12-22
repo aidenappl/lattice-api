@@ -580,3 +580,13 @@ func TestRollupSQL(t *testing.T) {
 		t.Error("rollup into 1d accepted")
 	}
 }
+
+func TestDropStartupOffline(t *testing.T) {
+	conds := []Condition{{Event: EvServerOffline}, {Event: EvDiskLow}}
+	if got := DropStartupOffline(conds, t0, t0.Add(time.Minute)); len(got) != 1 || got[0].Event != EvDiskLow {
+		t.Errorf("in grace = %+v", got)
+	}
+	if got := DropStartupOffline(conds, t0, t0.Add(OfflineStartupGrace)); len(got) != 2 {
+		t.Errorf("after grace = %+v", got)
+	}
+}

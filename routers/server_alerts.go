@@ -114,9 +114,31 @@ type ServerAlertLoop struct {
 	Sink    ConditionSink
 
 	lastRollup5m, lastRollup1h time.Time
+	started                    time.Time
+}
+
+// OfflineStartupGrace holds server.offline back after the API starts: hosts
+// reconnect within seconds of a restart, but until they do every one looks
+// disconnected.
+const OfflineStartupGrace = 3 * time.Minute
+
+// DropStartupOffline removes server.offline while the API is in its startup
+// grace.
+func DropStartupOffline(conds []Condition, started, now time.Time) []Condition {
+	if now.Sub(started) >= OfflineStartupGrace {
+		return conds
+	}
+	out := conds[:0:0]
+	for _, c := range conds {
+		if c.Event != EvServerOffline {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (l *ServerAlertLoop) Start(ctx context.Context) {
+	l.started = time.Now().UTC()
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -160,6 +182,14 @@ func (l *ServerAlertLoop) tick(ctx context.Context, now time.Time) {
 
 	var all []Condition
 	for _, s := range servers {
+		// last_seen_at is otherwise written only on connect and disconnect;
+		// keep it current so it means "seen", and so server.offline after an
+		// unclean API exit counts from the last minute, not the last connect.
+		if l.Handler.HostHub.IsConnected(s.ID) {
+			if err := query.SetServerStatus(db.DB, s.ID, structs.SERVER_STATUS_ONLINE); err != nil {
+				logger.WarnCtx(ctx, "server-alerts", "failed to touch server", logger.F{"server_id": s.ID, "error": err})
+			}
+		}
 		in, err := l.Handler.GatherConditionInput(s, now)
 		if err != nil {
 			logger.WarnCtx(ctx, "server-alerts", "failed to gather server state", logger.F{"server_id": s.ID, "error": err})
@@ -172,7 +202,7 @@ func (l *ServerAlertLoop) tick(ctx context.Context, now time.Time) {
 	} else {
 		logger.WarnCtx(ctx, "server-alerts", "failed to read worker updates", logger.F{"error": err})
 	}
-	all = FilterSnoozed(all, snoozed)
+	all = DropStartupOffline(FilterSnoozed(all, snoozed), l.started, now)
 	if err := l.Sink.Send(ctx, monitor.JobID(ctx), all); err != nil {
 		logger.WarnCtx(ctx, "server-alerts", "failed to emit server conditions", logger.F{"conditions": len(all), "error": err})
 	}

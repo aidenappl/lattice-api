@@ -739,7 +739,7 @@ then `EvaluateServer` per active server and `EvaluateWorkers` for apt reports, d
 conditions and send the rest to Monitor. `EvaluateServer` (`routers/server_conditions.go`) is pure
 and table-tested; thresholds are the named constants at the top of that file. A server in
 maintenance (`maintenance_until` in the future) gets nothing; a disconnected server gets only
-`server.offline` (after 2 min), because everything else stored about it is stale. Events go to
+`server.offline` (after 2 min), because everything else stored about it is stale. The loop refreshes `last_seen_at` for connected servers every tick and holds `server.offline` back for `OfflineStartupGrace` (3 min) after the API starts, while hosts reconnect. Events go to
 Monitor as **service `lattice-host`** (zone appleby) through `MonitorSink`, a direct NDJSON post to
 `MONITOR_INGEST_URL` with `MONITOR_API_KEY`: the go-monitor SDK is bound to service `lattice-api`, so
 it cannot file them. Each event's data carries `priority`, `message`, `server_id`/`server_name`/
