@@ -352,6 +352,72 @@ type VMConsole struct {
 	Lines       int    `json:"lines,omitempty"`
 }
 
+// ---- Windows maintenance commands (APL-931). Mirrors lattice-host
+// protocol/: each needs its own module in writable_modules; one maintenance
+// command runs at a time on a host (vm_busy otherwise).
+
+// Modules the maintenance commands need writable.
+const (
+	HostModuleWindowsUpdates = "windows.updates"
+	HostModuleWindowsLicence = "windows.licence"
+	HostModuleWindowsReboot  = "windows.reboot"
+)
+
+// UpdatesInstall is updates_install. It never reboots: detail.reboot_required
+// tells the API to send host_reboot. Empty IDs installs every pending
+// software update.
+type UpdatesInstall struct {
+	JobID string   `json:"job_id"`
+	IDs   []string `json:"ids,omitempty"`
+}
+
+// UpdatesInstallResult is updates_install's detail.
+type UpdatesInstallResult struct {
+	RebootRequired     bool              `json:"reboot_required"`
+	Installed          []UpdateJobResult `json:"installed"`
+	Failed             []UpdateJobResult `json:"failed"`
+	SkippedInteractive []string          `json:"skipped_interactive"`
+	NotPending         []string          `json:"not_pending"`
+}
+
+type UpdateJobResult struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Result  string `json:"result"`
+	HResult string `json:"hresult"`
+}
+
+// LicenceRearm is licence_rearm; it takes effect after host_reboot.
+type LicenceRearm struct {
+	JobID string `json:"job_id"`
+}
+
+// HostReboot is host_reboot: refused with vms_running while a lattice-vm VM
+// is not Off unless AllowRunningVMs. Succeeds once the restart is scheduled.
+type HostReboot struct {
+	JobID           string `json:"job_id"`
+	Reason          string `json:"reason"`
+	DelayS          int    `json:"delay_s,omitempty"`
+	AllowRunningVMs bool   `json:"allow_running_vms,omitempty"`
+}
+
+// HostLicence is host_updates.licence.
+type HostLicence struct {
+	Name            string     `json:"name"`
+	Status          string     `json:"status"`
+	Eval            bool       `json:"eval"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	RearmsRemaining *int       `json:"rearms_remaining"`
+}
+
+// Maintenance errors in host_job_status.error.
+const (
+	HostErrLicenceNotEval = "licence_not_eval"
+	HostErrNoRearms       = "no_rearms_left"
+	HostErrVMsRunning     = "vms_running"
+	HostErrNothingToApply = "nothing_to_install"
+)
+
 // VMCreateResult is vm_create's succeeded detail.
 type VMCreateResult struct {
 	HVID    string `json:"hv_id"`
