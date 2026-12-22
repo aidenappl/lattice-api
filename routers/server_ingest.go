@@ -92,23 +92,23 @@ func UpdatesFromHost(u socket.HostUpdates) (source string, pending, history []st
 			s := p.SizeBytes
 			size = &s
 		}
-		pending = append(pending, structs.ServerUpdate{UpdateID: truncate(p.ID, 128), Title: strPtr(p.Title),
-			Classification: strPtr(p.Classification), Severity: strPtr(p.Severity), SizeBytes: size,
+		pending = append(pending, structs.ServerUpdate{UpdateID: truncate(p.ID, 128), Title: hostStr(p.Title),
+			Classification: hostStr(p.Classification), Severity: hostStr(p.Severity), SizeBytes: size,
 			ReleasedAt: p.ReleasedAt, RebootRequired: p.RebootRequired, State: structs.UPDATE_STATE_PENDING})
 	}
 	for _, h := range u.History {
 		if strings.TrimSpace(h.ID) == "" || h.InstalledAt == nil {
 			continue
 		}
-		history = append(history, structs.ServerUpdate{UpdateID: truncate(h.ID, 128), Title: strPtr(h.Title),
-			State: historyState(h.Result), HResult: strPtr(h.HResult), InstalledAt: h.InstalledAt})
+		history = append(history, structs.ServerUpdate{UpdateID: truncate(h.ID, 128), Title: hostStr(h.Title),
+			State: historyState(h.Result), HResult: hostStr(h.HResult), InstalledAt: h.InstalledAt})
 	}
 	var reasons json.RawMessage
 	if len(u.RebootReasons) > 0 {
 		reasons, _ = json.Marshal(u.RebootReasons) // []string never fails
 	}
 	checked := u.CheckedAt
-	status = structs.ServerUpdateStatus{CheckOK: u.CheckOK, CheckError: strPtr(truncate(u.CheckError, 1024)),
+	status = structs.ServerUpdateStatus{CheckOK: u.CheckOK, CheckError: hostStr(truncate(u.CheckError, 1024)),
 		RebootPending: u.RebootPending, RebootPendingSince: u.RebootPendingSince, RebootReasons: reasons,
 		Licence: u.Licence, Defender: u.Defender}
 	if !checked.IsZero() {
@@ -132,7 +132,7 @@ func VMsFromCapacity(c socket.HostCapacity) []structs.ServerVM {
 		if lvm == nil {
 			lvm = ParseLatticeVMID(v.Notes)
 		}
-		out = append(out, structs.ServerVM{HVID: truncate(id, 64), Name: truncate(v.Name, 255), State: strPtr(v.State),
+		out = append(out, structs.ServerVM{HVID: truncate(id, 64), Name: truncate(v.Name, 255), State: hostStr(v.State),
 			VCPUs: v.VCPUs, StartupMB: v.StartupMB, AssignedMB: v.AssignedMB, LatticeVMID: lvm, Managed: lvm != nil})
 	}
 	return out
