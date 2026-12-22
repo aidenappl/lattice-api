@@ -33,6 +33,7 @@ type VM struct {
 	CreatedByTokenID *int            `json:"created_by_token_id"`
 	AgentSession     *string         `json:"agent_session"`
 	Reason           *string         `json:"reason"`
+	DestroyReason    *string         `json:"destroy_reason"`
 	Ref              *string         `json:"ref"`
 	PlanID           string          `json:"plan_id"`
 	ProvisioningAt   *time.Time      `json:"provisioning_at"`

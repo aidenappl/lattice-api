@@ -267,10 +267,43 @@ func (s *VMService) HandleRetryVM(w http.ResponseWriter, r *http.Request) {
 	s.vmAction(w, r, "retry", func(vm *structs.VM) error { return s.Retry(r.Context(), vmActor(r), vm) })
 }
 
-// HandleDestroyVM DELETE /admin/vms/{id} (admin). 409 with data.stacks when
-// the VM's worker still runs stacks.
+// HandleDestroyVM DELETE /admin/vms/{id}?reason= (admin). 409 with
+// data.stacks when the VM's worker still runs stacks. reason travels in the
+// query (DELETE bodies are unreliable) and is required from API tokens.
 func (s *VMService) HandleDestroyVM(w http.ResponseWriter, r *http.Request) {
-	s.vmAction(w, r, "delete", func(vm *structs.VM) error { return s.Destroy(r.Context(), vmActor(r), vm) })
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if msg := destroyReasonError(vmActor(r), reason); msg != "" {
+		responder.SendError(w, http.StatusBadRequest, msg)
+		return
+	}
+	vm, ok := vmOrError(w, r)
+	if !ok {
+		return
+	}
+	if err := s.Destroy(r.Context(), vmActor(r), vm, reason); err != nil {
+		denyVM(w, r, err, "delete", &vm.ID, "failed to delete vm")
+		return
+	}
+	var extra map[string]any
+	if reason != "" {
+		extra = map[string]any{"reason": reason}
+	}
+	logAudit(r, "delete", "vm", &vm.ID, vmAuditDetails(vmActor(r), "requested", extra))
+	if fresh, err := query.GetVM(db.DB, vm.ID); err == nil {
+		vm = fresh
+	}
+	responder.New(w, vm, "delete requested")
+}
+
+// destroyReasonError validates DELETE /admin/vms/{id}'s reason.
+func destroyReasonError(a VMActor, reason string) string {
+	if a.IsToken && reason == "" {
+		return "reason is required when an API token destroys a vm (?reason=)"
+	}
+	if len(reason) > 512 {
+		return "reason must be at most 512 characters"
+	}
+	return ""
 }
 
 func derefInt(p *int) int {

@@ -276,3 +276,66 @@ func InterruptRunningOperations(engine db.Queryable, now time.Time) ([]ServerOpe
 	}
 	return ops, nil
 }
+
+// PlanWorkerRow is a worker as the patch planner sees it.
+type PlanWorkerRow struct {
+	ID       int
+	Name     string
+	ServerID *int
+	Active   bool
+	Labels   *string
+}
+
+// ListPlanWorkers lists every active worker with its server binding.
+func ListPlanWorkers(engine db.Queryable) ([]PlanWorkerRow, error) {
+	rows, err := engine.Query("SELECT id, name, server_id, active, labels FROM workers WHERE active = 1 ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PlanWorkerRow{}
+	for rows.Next() {
+		var w PlanWorkerRow
+		if err := rows.Scan(&w.ID, &w.Name, &w.ServerID, &w.Active, &w.Labels); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// CancelQueuedOperations cancels a rolling run's queued servers.
+func CancelQueuedOperations(engine db.Queryable, rollingID, reason string, now time.Time) error {
+	_, err := engine.Exec(`UPDATE server_operations SET status = 'cancelled', error = ?, finished_at = ?
+		WHERE rolling_id = ? AND status = 'queued'`, truncate(reason, 1024), now, rollingID)
+	return err
+}
+
+// NextQueuedOperation is a rolling run's next queued server, by index.
+func NextQueuedOperation(engine db.Queryable, rollingID string) (*ServerOperation, error) {
+	return getOp(engine, "rolling_id = ? AND status = 'queued' ORDER BY rolling_index LIMIT 1", rollingID)
+}
+
+// ListRollingOperations lists a rolling run's operations in order.
+func ListRollingOperations(engine db.Queryable, rollingID string) ([]ServerOperation, error) {
+	rows, err := engine.Query("SELECT "+opColumns+" FROM server_operations WHERE rolling_id = ? ORDER BY rolling_index", rollingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ServerOperation{}
+	for rows.Next() {
+		o, err := scanOp(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *o)
+	}
+	return out, rows.Err()
+}
+
+// SetVMDestroyReason records why a VM is being destroyed.
+func SetVMDestroyReason(engine db.Queryable, id int, reason string) error {
+	_, err := engine.Exec("UPDATE vms SET destroy_reason = ? WHERE id = ?", truncate(reason, 512), id)
+	return err
+}
