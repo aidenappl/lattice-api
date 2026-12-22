@@ -1295,7 +1295,7 @@ func (s *VMService) Tick(ctx context.Context) {
 		}
 		for _, o := range VMOrphans(srv.ID, vms, observed) {
 			anomalies = append(anomalies, healthscan.Anomaly{ID: fmt.Sprintf("vm_orphan:%d:%s", srv.ID, o.HVID), Type: "vm_orphan",
-				Message: fmt.Sprintf("%s on %s is marked lattice-vm:%d but no Lattice VM owns it", o.Name, srv.Name, *o.LatticeVMID),
+				Message:    fmt.Sprintf("%s on %s is marked lattice-vm:%d but no Lattice VM owns it", o.Name, srv.Name, *o.LatticeVMID),
 				DetectedAt: now, Details: map[string]any{"server_id": srv.ID, "hv_id": o.HVID, "lattice_vm_id": *o.LatticeVMID}})
 		}
 	}

@@ -231,6 +231,10 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			}
 
 			logWorkerWriteErr("worker info update", session.WorkerID, query.UpdateWorkerInfo(db.DB, session.WorkerID, osStr, arch, dockerVersion, ipAddress, runnerVersion))
+			// APL-930: a VM's runner registering on its seed token marks the VM online.
+			if routers.VMs != nil {
+				routers.VMs.OnWorkerRegistered(ctx, session.WorkerID, ipAddress)
+			}
 
 		case socket.MsgDeploymentProgress:
 			adminHub.BroadcastJSON(map[string]any{

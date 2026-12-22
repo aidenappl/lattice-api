@@ -138,13 +138,13 @@ func VMNameTaken(engine db.Queryable, name string) (bool, error) {
 // VMUpdate sets the non-nil fields. ClearX fields set the column to NULL.
 type VMUpdate struct {
 	Status, Step, JobID, Error, Drift, ConsoleTail, HVID, IP, UnifiReservation *string
-	WorkerTokenID                                                             *int
-	Attempt                                                                   *int
-	VCPU                                                                      *int
-	RAMMB, DiskGB                                                             *int64
-	PendingSpec                                                               json.RawMessage
-	ClearError, ClearDrift, ClearPendingSpec, ClearUnifi                      bool
-	ProvisioningAt, OnlineAt, DestroyedAt                                     *time.Time
+	WorkerTokenID                                                              *int
+	Attempt                                                                    *int
+	VCPU                                                                       *int
+	RAMMB, DiskGB                                                              *int64
+	PendingSpec                                                                json.RawMessage
+	ClearError, ClearDrift, ClearPendingSpec, ClearUnifi                       bool
+	ProvisioningAt, OnlineAt, DestroyedAt                                      *time.Time
 }
 
 func UpdateVM(engine db.Queryable, id int, u VMUpdate) error {

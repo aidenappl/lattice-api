@@ -234,9 +234,11 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 		if err := socket.DecodeHostPayload(msg, &j); err != nil {
 			return err
 		}
-		// Phase 1 sends only host_refresh, so a job status is either a refresh
-		// ack or a refused command (module_not_writable). Log it; jobs get
-		// storage with the phases that create them.
+		// VM jobs (APL-930) drive their VM's status; every job status is
+		// also logged.
+		if h.VMs != nil {
+			h.VMs.OnJobStatus(ctx, serverID, j)
+		}
 		level := logger.LevelInfo
 		if j.Status == "failed" {
 			level = logger.LevelWarn
