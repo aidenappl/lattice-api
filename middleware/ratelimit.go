@@ -199,7 +199,7 @@ func RateLimitMiddleware(next http.Handler) http.Handler {
 		if path == "/healthcheck" || strings.HasPrefix(path, "/ws/") ||
 			path == "/auth/sso/config" || path == "/auth/sso/login" ||
 			path == "/auth/sso/callback" || path == "/version" ||
-			path == "/install/runner" {
+			path == "/install/runner" || path == "/install/host" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -212,6 +212,7 @@ func RateLimitMiddleware(next http.Handler) http.Handler {
 		// exists to absorb, and the limiter stops it from ever getting that far.
 		if strings.HasPrefix(path, "/api/deploy/") ||
 			strings.HasPrefix(path, "/api/automations/") ||
+			path == "/api/hosts/join" ||
 			path == "/auth/login" || path == "/auth/refresh" {
 			if !authLimiter.allow(ip, 1, 5) {
 				w.Header().Set("Content-Type", "application/json")
