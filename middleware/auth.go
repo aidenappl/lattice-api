@@ -23,6 +23,7 @@ const (
 	UserContextKey       contextKey = "user"
 	AuthMethodContextKey contextKey = "auth_method"
 	APITokenIDContextKey contextKey = "api_token_id"
+	APITokenScopesKey    contextKey = "api_token_scopes"
 	latticeTokenName                = "lattice-access-token"
 )
 
@@ -108,11 +109,12 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 		// Try API token (long-lived) from Authorization header
 		if bearerToken != "" {
 			if user, apiToken := validateApiToken(r.Context(), bearerToken); user != nil {
-				if !apiTokenScopeAllows(apiToken.Scopes, r.Method) {
+				if !apiTokenScopeAllows(apiToken.Scopes, r.Method, r.URL.Path) {
 					responder.SendError(w, http.StatusForbidden, "api token scope does not permit this operation")
 					return
 				}
-				r = r.WithContext(context.WithValue(r.Context(), APITokenIDContextKey, apiToken.ID))
+				ctx := context.WithValue(r.Context(), APITokenIDContextKey, apiToken.ID)
+				r = r.WithContext(context.WithValue(ctx, APITokenScopesKey, derefScopes(apiToken.Scopes)))
 				next.ServeHTTP(w, withUser(w, withAuthMethod(r, AuthMethodAPIToken), user))
 				return
 			}
@@ -173,6 +175,20 @@ func RequireSessionAdmin(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
+// RequireSessionEditor is RequireSessionAdmin for editor-level actions:
+// editor or admin, signed in by browser session, never an API token
+// (403 error_code 4031). APL-929: silencing a host's alerts is for people.
+func RequireSessionEditor(next http.HandlerFunc) http.HandlerFunc {
+	return RequireEditor(func(w http.ResponseWriter, r *http.Request) {
+		switch GetAuthMethodFromContext(r.Context()) {
+		case AuthMethodJWTHeader, AuthMethodJWTCookie, AuthMethodSSO:
+			next(w, r)
+		default:
+			responder.SendErrorWithCode(w, http.StatusForbidden, "requires a signed-in editor", 4031)
+		}
+	})
+}
+
 // RequireEditor wraps a handler to require the authenticated user has admin or editor role.
 func RequireEditor(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -229,11 +245,115 @@ func WorkerTokenAuth(r *http.Request) (int, bool) {
 // A nil/empty scope means the token is UNRESTRICTED — this is the backward-
 // compatible default for tokens minted before scope enforcement existed (the
 // dashboard and MCP never sent a scopes field, so every existing token is nil).
+//
+// Resource scopes (APL-929) grant only their own surface, and VM writes need
+// them even on tokens whose other scopes are unrestricted:
+//
+//	servers:read    — GET /admin/servers… and /admin/updates
+//	vms:read        — GET /admin/vms…
+//	vms:plan        — vms:read + POST /admin/vms/plan
+//	vms:create      — vms:plan + create, and start/stop/resize/retry/destroy
+//	                  of VMs this token created
+//	vms:destroy:own — destroy VMs this token created (without vms:create)
+//
+// The nil-scope exception does NOT extend to VMs: a nil, read, write or
+// admin token may read VMs but never plan, create, change or destroy one.
 const (
-	ScopeRead  = "read"
-	ScopeWrite = "write"
-	ScopeAdmin = "admin"
+	ScopeRead          = "read"
+	ScopeWrite         = "write"
+	ScopeAdmin         = "admin"
+	ScopeServersRead   = "servers:read"
+	ScopeVMsRead       = "vms:read"
+	ScopeVMsPlan       = "vms:plan"
+	ScopeVMsCreate     = "vms:create"
+	ScopeVMsDestroyOwn = "vms:destroy:own"
 )
+
+// VM operations a token scope is checked against.
+const (
+	VMOpRead    = "read"
+	VMOpPlan    = "plan"
+	VMOpCreate  = "create"
+	VMOpManage  = "manage" // start, stop, resize, retry
+	VMOpDestroy = "destroy"
+)
+
+func derefScopes(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func scopeSet(scopes string) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range strings.Split(scopes, ",") {
+		if v := strings.TrimSpace(strings.ToLower(p)); v != "" {
+			out[v] = true
+		}
+	}
+	return out
+}
+
+// VMScopeNeeded is the scope an API token needs for a VM operation.
+func VMScopeNeeded(op string) string {
+	switch op {
+	case VMOpRead:
+		return ScopeVMsRead
+	case VMOpPlan:
+		return ScopeVMsPlan
+	case VMOpDestroy:
+		return ScopeVMsDestroyOwn
+	}
+	return ScopeVMsCreate
+}
+
+// VMScopeAllows reports whether an API token's scopes permit a VM
+// operation. Reads are allowed for every token that could read before
+// (nil, read, write, admin) and for any vms:* scope; everything else needs
+// its explicit vms:* scope.
+func VMScopeAllows(scopes, op string) bool {
+	has := scopeSet(scopes)
+	switch op {
+	case VMOpRead:
+		return len(has) == 0 || has[ScopeRead] || has[ScopeWrite] || has[ScopeAdmin] ||
+			has[ScopeVMsRead] || has[ScopeVMsPlan] || has[ScopeVMsCreate] || has[ScopeVMsDestroyOwn]
+	case VMOpPlan:
+		return has[ScopeVMsPlan] || has[ScopeVMsCreate]
+	case VMOpCreate, VMOpManage:
+		return has[ScopeVMsCreate]
+	case VMOpDestroy:
+		return has[ScopeVMsCreate] || has[ScopeVMsDestroyOwn]
+	}
+	return false
+}
+
+// GetAPITokenScopesFromContext returns the authenticating token's scopes
+// ("" for unrestricted) and whether a token authenticated the request.
+func GetAPITokenScopesFromContext(ctx context.Context) (string, bool) {
+	if GetAuthMethodFromContext(ctx) != AuthMethodAPIToken {
+		return "", false
+	}
+	v, _ := ctx.Value(APITokenScopesKey).(string)
+	return v, true
+}
+
+// RequireVMScope checks an API token against a VM operation's scope (people
+// pass through; their role checks apply). Every /admin/vms route is wrapped
+// in it: DualAuth defers those paths here. Refusal: 403, error_code 4101,
+// data {code: scope_missing, needed}.
+func RequireVMScope(op string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if scopes, isToken := GetAPITokenScopesFromContext(r.Context()); isToken && !VMScopeAllows(scopes, op) {
+			needed := VMScopeNeeded(op)
+			logger.EventCtx(r.Context(), logger.LevelWarn, "vm.denied", "vm", "vm operation denied", logger.F{"code": "scope_missing", "op": op, "needed": needed})
+			responder.SendErrorWithData(w, http.StatusForbidden, "api token lacks the "+needed+" scope", 4101,
+				map[string]any{"code": "scope_missing", "needed": needed})
+			return
+		}
+		next(w, r)
+	}
+}
 
 func isSafeMethod(m string) bool {
 	switch m {
@@ -247,21 +367,28 @@ func isSafeMethod(m string) bool {
 // string may perform a request with the given HTTP method. A nil/empty scope is
 // unrestricted; a scope granting write/admin allows all methods; anything else
 // (read-only or unknown-but-non-write) is limited to safe methods.
-func apiTokenScopeAllows(scopes *string, method string) bool {
-	if scopes == nil {
-		return true // unrestricted (legacy token)
-	}
-	s := strings.TrimSpace(*scopes)
-	if s == "" {
+//
+// /admin/vms paths are deferred to RequireVMScope on each route, which
+// answers with a structured scope_missing. Tokens holding only resource
+// scopes (servers:*, vms:*) reach only their own surface.
+func apiTokenScopeAllows(scopes *string, method, path string) bool {
+	if path == "/admin/vms" || strings.HasPrefix(path, "/admin/vms/") {
 		return true
 	}
-	for _, p := range strings.Split(s, ",") {
-		switch strings.TrimSpace(strings.ToLower(p)) {
-		case ScopeWrite, ScopeAdmin:
-			return true
-		}
+	has := scopeSet(derefScopes(scopes))
+	if len(has) == 0 || has[ScopeWrite] || has[ScopeAdmin] {
+		return true // unrestricted (legacy token), or write/admin
 	}
-	return isSafeMethod(method)
+	if !isSafeMethod(method) {
+		return false
+	}
+	if has[ScopeRead] {
+		return true
+	}
+	if has[ScopeServersRead] && (path == "/admin/servers" || strings.HasPrefix(path, "/admin/servers/") || path == "/admin/updates") {
+		return true
+	}
+	return false
 }
 
 // NormalizeApiTokenScopes validates and canonicalizes a user-supplied scopes
@@ -284,7 +411,7 @@ func NormalizeApiTokenScopes(scopes *string) (*string, bool) {
 			continue
 		}
 		switch v {
-		case ScopeRead, ScopeWrite, ScopeAdmin:
+		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn:
 		default:
 			return nil, false
 		}
