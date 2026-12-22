@@ -14,6 +14,7 @@ const (
 	MsgContainerStatus       = "container_status"
 	MsgContainerHealthStatus = "container_health_status"
 	MsgContainerSync         = "container_sync"
+	MsgContainerInventory    = "container_inventory"
 	MsgDeploymentProgress    = "deployment_progress"
 	MsgDeploymentStatus      = "deployment_status"
 	MsgContainerLogs         = "container_logs"

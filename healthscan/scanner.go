@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,6 +112,14 @@ type Scanner struct {
 	// dbOrphans is the last db_sync's unowned database containers and volumes
 	// per worker, computed by the db_sync handler against database_instances.
 	dbOrphans map[int]workerDatabaseOrphans
+
+	// inventory is each worker's last container_inventory: every container
+	// on the host in any state (APL-963). Kept apart from containerState,
+	// which lists running containers only and drives the unmanaged check.
+	inventory map[int]workerContainerState
+
+	// scanRequests coalesces RequestScan calls into one pending scan.
+	scanRequests chan struct{}
 }
 
 type workerContainerState struct {
@@ -125,6 +134,8 @@ func New(db *sql.DB, adminHub *socket.AdminHub, workerHub *socket.WorkerHub) *Sc
 		workerHub:      workerHub,
 		containerState: make(map[int]workerContainerState),
 		dbOrphans:      make(map[int]workerDatabaseOrphans),
+		inventory:      make(map[int]workerContainerState),
+		scanRequests:   make(chan struct{}, 1),
 	}
 }
 
@@ -137,7 +148,14 @@ func (s *Scanner) Start() {
 
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			select {
+			case <-ticker.C:
+			case <-s.scanRequests:
+				// Space requested scans out so a flapping worker can't
+				// turn this into a busy loop.
+				time.Sleep(minRequestedScanGap)
+			}
 			s.safeScan()
 		}
 	}()
@@ -149,6 +167,31 @@ func (s *Scanner) Start() {
 func (s *Scanner) safeScan() {
 	defer logger.Recover("healthscan.scan")
 	s.scan(monitor.WithJobID(context.Background(), monitor.NewJobID()))
+}
+
+// minRequestedScanGap is the least time between scans run on request.
+const minRequestedScanGap = 5 * time.Second
+
+// RequestScan asks for a scan before the next 5-minute tick, e.g. when a
+// container was just marked missing, so lattice_get_anomalies reports it
+// within seconds rather than minutes. Requests made while one is pending
+// collapse into it. Before Start runs the request waits for the first scan.
+func (s *Scanner) RequestScan() {
+	select {
+	case s.scanRequests <- struct{}{}:
+	default:
+	}
+}
+
+// UpdateWorkerInventory records a worker's complete container list from
+// container_inventory.
+func (s *Scanner) UpdateWorkerInventory(workerID int, containerNames []string) {
+	s.containerStateMu.Lock()
+	defer s.containerStateMu.Unlock()
+	s.inventory[workerID] = workerContainerState{
+		Containers: containerNames,
+		UpdatedAt:  time.Now(),
+	}
 }
 
 // UpdateWorkerContainers is called from the heartbeat handler to keep the scanner
@@ -223,6 +266,11 @@ func (s *Scanner) pruneContainerState(workers []structs.Worker) {
 			delete(s.containerState, id)
 		}
 	}
+	for id, st := range s.inventory {
+		if _, ok := live[id]; !ok || time.Since(st.UpdatedAt) > time.Hour {
+			delete(s.inventory, id)
+		}
+	}
 	for id, o := range s.dbOrphans {
 		if _, ok := live[id]; !ok || time.Since(o.UpdatedAt) > time.Hour {
 			delete(s.dbOrphans, id)
@@ -283,6 +331,7 @@ func (s *Scanner) scan(ctx context.Context) {
 		s.containerStateMu.RLock()
 		state, hasState := s.containerState[w.ID]
 		dbOrphans, hasDbOrphans := s.dbOrphans[w.ID]
+		inv, hasInv := s.inventory[w.ID]
 		s.containerStateMu.RUnlock()
 
 		// Unowned database containers and volumes come from db_sync, which is
@@ -298,8 +347,15 @@ func (s *Scanner) scan(ctx context.Context) {
 			}
 		}
 
-		if !hasState || time.Since(state.UpdatedAt) > 2*time.Minute {
+		// A fresh inventory alone is enough for the missing check: it is
+		// sent every heartbeat, container_stats only every third.
+		invFresh := hasInv && time.Since(inv.UpdatedAt) <= 2*time.Minute
+		stateFresh := hasState && time.Since(state.UpdatedAt) <= 2*time.Minute
+		if !invFresh && !stateFresh {
 			continue // no fresh data to compare
+		}
+		if !stateFresh {
+			state = workerContainerState{}
 		}
 
 		// Get expected containers for this worker from DB
@@ -330,8 +386,15 @@ func (s *Scanner) scan(ctx context.Context) {
 		// that teaches an operator to stop reading this list.
 		managedDatabases := s.managedDatabaseNames(ctx, w.ID)
 
+		// What the missing check compares against: the inventory when the
+		// runner sends one (every container, any state), else the running
+		// containers from container_stats (older runners).
 		workerNames := make(map[string]bool)
-		for _, name := range state.Containers {
+		present := state.Containers
+		if invFresh {
+			present = inv.Containers
+		}
+		for _, name := range present {
 			workerNames[name] = true
 		}
 
@@ -363,20 +426,7 @@ func (s *Scanner) scan(ctx context.Context) {
 		}
 
 		// Check for missing containers (in DB but not on worker)
-		for name, status := range expectedNames {
-			if status == "running" && !workerNames[name] {
-				anomalies = append(anomalies, Anomaly{
-					ID:            anomalyID(w.ID, "missing_container", name),
-					Type:          AnomalyMissing,
-					WorkerID:      w.ID,
-					WorkerName:    w.Name,
-					ContainerName: name,
-					Message:       "Container expected to be running but not found on worker",
-					DetectedAt:    time.Now(),
-					Details:       map[string]any{"expected_status": status},
-				})
-			}
-		}
+		anomalies = append(anomalies, missingContainerAnomalies(w.ID, w.Name, expectedNames, workerNames, time.Now())...)
 	}
 
 	// Update stored anomalies and broadcast if changed
@@ -415,6 +465,36 @@ func (s *Scanner) scan(ctx context.Context) {
 	default:
 		logger.DebugCtx(ctx, "healthscan", "scan complete, all workers healthy")
 	}
+}
+
+// missingContainerAnomalies reports stack containers that should be on the
+// worker but are not: stored running and absent from what the worker reports,
+// or already marked missing by the container_inventory reconciler (APL-963).
+func missingContainerAnomalies(workerID int, workerName string, expected map[string]string, onWorker map[string]bool, now time.Time) []Anomaly {
+	var out []Anomaly
+	for name, status := range expected {
+		msg := ""
+		switch {
+		case status == string(structs.ContainerStatusMissing):
+			msg = "Container is gone from its worker (removed outside a deployment); redeploy the stack to recreate it"
+		case status == string(structs.ContainerStatusRunning) && !onWorker[name]:
+			msg = "Container expected to be running but not found on worker"
+		default:
+			continue
+		}
+		out = append(out, Anomaly{
+			ID:            anomalyID(workerID, string(AnomalyMissing), name),
+			Type:          AnomalyMissing,
+			WorkerID:      workerID,
+			WorkerName:    workerName,
+			ContainerName: name,
+			Message:       msg,
+			DetectedAt:    now,
+			Details:       map[string]any{"expected_status": status},
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ContainerName < out[j].ContainerName })
+	return out
 }
 
 func (s *Scanner) checkStaleWorker(ctx context.Context, workerID int, workerName string) []Anomaly {

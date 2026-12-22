@@ -33,6 +33,7 @@ func TestContainerStatusIsValid(t *testing.T) {
 		{"pending", true},
 		{"paused", true},
 		{"restarting", true},
+		{"missing", true},
 		{"exited", false},
 		{"", false},
 	}

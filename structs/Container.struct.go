@@ -50,12 +50,16 @@ const (
 	ContainerStatusPending    ContainerStatus = "pending"
 	ContainerStatusPaused     ContainerStatus = "paused"
 	ContainerStatusRestarting ContainerStatus = "restarting"
+	// ContainerStatusMissing: the worker's container_inventory no longer lists
+	// it (removed outside a deployment, APL-963). The next container_sync for
+	// it, after a redeploy or recreate, overwrites it.
+	ContainerStatusMissing ContainerStatus = "missing"
 )
 
 func (s ContainerStatus) IsValid() bool {
 	switch s {
 	case ContainerStatusRunning, ContainerStatusStopped, ContainerStatusError,
-		ContainerStatusPending, ContainerStatusPaused, ContainerStatusRestarting:
+		ContainerStatusPending, ContainerStatusPaused, ContainerStatusRestarting, ContainerStatusMissing:
 		return true
 	}
 	return false

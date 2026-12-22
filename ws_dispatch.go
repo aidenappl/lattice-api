@@ -337,6 +337,21 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			}
 			safeGo("container-sync", func() { handleContainerSync(msg.Payload) })
 
+		case socket.MsgContainerInventory:
+			// The worker's complete container list (APL-963). It feeds the
+			// health scanner (authoritative over heartbeat container_stats,
+			// which lists running containers only) and marks stack containers
+			// gone from the worker as missing.
+			if names, ok := parseInventoryNames(msg.Payload); ok {
+				scanner.UpdateWorkerInventory(session.WorkerID, names)
+				workerID := session.WorkerID
+				safeGo("container-inventory", func() {
+					if handleContainerInventory(ctx, workerID, names) {
+						scanner.RequestScan()
+					}
+				})
+			}
+
 		case socket.MsgContainerLogs:
 			adminHub.BroadcastJSON(map[string]any{
 				"type":      "container_logs",
