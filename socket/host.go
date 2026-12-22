@@ -268,7 +268,9 @@ func (h *HostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	hello := Envelope{Type: MsgConnected, Payload: map[string]any{"server_time": time.Now().UTC().Format(time.RFC3339)}}
-	_ = h.Hub.SendJSONToHost(serverID, hello)
+	if err := h.Hub.SendJSONToHost(serverID, hello); err != nil {
+		logger.WarnCtx(r.Context(), "socket", "host hello not queued", logger.F{"server_id": serverID, "error": err})
+	}
 
 	go h.writePump(ctx, session)
 	go h.readPump(ctx, session)

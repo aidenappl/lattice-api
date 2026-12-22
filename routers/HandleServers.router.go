@@ -505,6 +505,9 @@ func HandleInstallHost(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-	_, _ = w.Write(InstallHostScript)
+	if _, err := w.Write(InstallHostScript); err != nil {
+		logger.WarnCtx(r.Context(), "install", "host install script write failed", logger.F{"error": err})
+	}
 }

@@ -18,6 +18,9 @@ import (
 //go:embed install/runner.sh
 var installRunnerScript []byte
 
+//go:embed install/host.ps1
+var installHostScript []byte
+
 // Set via -ldflags at build time: -X main.Version=<value>
 var Version = "dev"
 
@@ -86,6 +89,11 @@ func main() {
 	}).Methods(http.MethodGet)
 
 	r.HandleFunc("/install/runner", routers.HandleInstallRunner).Methods(http.MethodGet)
+	r.HandleFunc("/install/host", routers.HandleInstallHost).Methods(http.MethodGet)
+
+	// lattice-host enrolment (public, join-token-authenticated, rate-limited
+	// like auth, CSRF-exempt: a host has no cookie). APL-923.
+	r.HandleFunc("/api/hosts/join", routers.HandleHostJoin).Methods(http.MethodPost)
 
 	// CI/CD deploy (public, token-authenticated)
 	r.HandleFunc("/api/deploy/{token}", app.deployHandler.HandlePublicDeploy).Methods(http.MethodPost)
@@ -152,6 +160,19 @@ func main() {
 	admin.HandleFunc("/workers/{id}/networks", app.networkHandler.HandleListNetworks).Methods(http.MethodGet)
 	admin.HandleFunc("/workers/{id}/networks", middleware.RequireEditor(app.networkHandler.HandleCreateNetwork)).Methods(http.MethodPost)
 	admin.HandleFunc("/workers/{id}/networks/{name}", middleware.RequireEditor(app.networkHandler.HandleDeleteNetwork)).Methods(http.MethodDelete)
+	// Servers (APL-923). Enrolment, settings and delete are for a signed-in
+	// admin only, never an API token.
+	admin.HandleFunc("/servers", app.serverHandler.HandleListServers).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/join-tokens", middleware.RequireSessionAdmin(routers.HandleCreateHostJoinToken)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}", app.serverHandler.HandleGetServer).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}", middleware.RequireSessionAdmin(app.serverHandler.HandleUpdateServer)).Methods(http.MethodPatch)
+	admin.HandleFunc("/servers/{id:[0-9]+}", middleware.RequireSessionAdmin(app.serverHandler.HandleDeleteServer)).Methods(http.MethodDelete)
+	admin.HandleFunc("/servers/{id:[0-9]+}/inventory", routers.HandleGetServerInventory).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}/health", routers.HandleGetServerHealth).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}/updates", routers.HandleGetServerUpdates).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}/capacity", routers.HandleGetServerCapacity).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}/vms", routers.HandleGetServerVMs).Methods(http.MethodGet)
+	admin.HandleFunc("/servers/{id:[0-9]+}/refresh", middleware.RequireEditor(app.serverHandler.HandleRefreshServer)).Methods(http.MethodPost)
 	admin.HandleFunc("/worker-tokens/{id}", middleware.RequireEditor(routers.HandleDeleteWorkerToken)).Methods(http.MethodDelete)
 
 	// API Tokens
@@ -325,10 +346,12 @@ func main() {
 
 	// WebSocket endpoints
 	r.Handle("/ws/worker", app.workerHandler).Methods(http.MethodGet)
+	r.Handle("/ws/host", app.hostHandler).Methods(http.MethodGet)
 	r.Handle("/ws/admin", middleware.DualAuthMiddleware(middleware.RejectPending(app.adminHandler))).Methods(http.MethodGet)
 
 	startServer(r, func() {
 		app.workerHub.CloseAll(websocket.CloseGoingAway, "server shutting down")
+		app.hostHub.CloseAll(websocket.CloseGoingAway, "server shutting down")
 		app.adminHub.CloseAll(websocket.CloseGoingAway, "server shutting down")
 	})
 }

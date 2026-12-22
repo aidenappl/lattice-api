@@ -36,6 +36,9 @@ type appContext struct {
 	scanner       *healthscan.Scanner
 	workerHandler *socket.WorkerHandler
 	adminHandler  *socket.AdminHandler
+	hostHub       *socket.HostHub
+	hostHandler   *socket.HostHandler
+	serverHandler *routers.ServerHandler
 
 	deployHandler          *routers.DeployHandler
 	containerActionHandler *routers.ContainerActionHandler
@@ -60,6 +63,7 @@ func initApp() *appContext {
 	logger.InfoCtx(context.Background(), "server", "Lattice API starting", logger.F{"version": Version})
 
 	routers.InstallScript = installRunnerScript
+	routers.InstallHostScript = installHostScript
 	routers.APIVersion = Version
 	routers.ContainerRecordsChanged = containerNameCache.InvalidateAll
 
@@ -173,7 +177,19 @@ func initApp() *appContext {
 	automationExecutor := automations.NewExecutor(automations.DBStore{}, containerActionHandler)
 	dbScheduler.StartAutomations(automationExecutor)
 
+	// Servers (APL-923): lattice-host agents on /ws/host. Inert until a host
+	// enrols.
+	hostHub := socket.NewHostHub()
+	serverHandler := &routers.ServerHandler{HostHub: hostHub, AdminHub: adminHub, Live: routers.NewServerLiveSamples()}
+	hostHandler := socket.NewHostHandler(hostHub)
+	hostHandler.AuthFunc = middleware.HostTokenAuth
+	hostHandler.ClientIP = middleware.ClientIP
+	configureHostHandler(hostHandler, adminHub, serverHandler)
+
 	return &appContext{
+		hostHub:       hostHub,
+		hostHandler:   hostHandler,
+		serverHandler: serverHandler,
 		workerHub:     workerHub,
 		adminHub:      adminHub,
 		scanner:       scanner,
