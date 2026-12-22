@@ -1,0 +1,160 @@
+# Lattice Host installer (APL-923)
+#
+# Installs lattice-host, the read-only Lattice agent for a Windows Server /
+# Hyper-V host, enrols it with a single-use join token and starts its service.
+#
+#   $env:LATTICE_JOIN_TOKEN = '<token from Lattice → Servers → Add server>'
+#   irm https://lattice-api.appleby.cloud/install/host | iex
+#
+# Run in an elevated PowerShell (Administrator). Settings, all optional except
+# the token, are read from the environment:
+#
+#   LATTICE_JOIN_TOKEN    single-use join token (required, valid 30 minutes)
+#   LATTICE_API_URL       API base URL (default https://lattice-api.appleby.cloud)
+#   LATTICE_HOST_VERSION  release tag to install, e.g. v0.3.1 (default: latest)
+#
+# The binary comes from the lattice-host GitHub release and is verified against
+# the release's .sha256 file before anything runs. GitHub's API is never
+# called (no rate limit): /releases/latest/download/<asset> redirects to the
+# newest release's asset.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$Repo       = 'aidenappl/lattice-host'
+$Asset      = 'lattice-host_windows_amd64.exe'
+$InstallDir = Join-Path $env:ProgramFiles 'Lattice Host'
+$ExePath    = Join-Path $InstallDir 'lattice-host.exe'
+
+function Fail([string]$msg) {
+    Write-Host "error: $msg" -ForegroundColor Red
+    exit 1
+}
+
+function Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+
+# ---- preflight ----
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Fail 'run this from an elevated PowerShell (Run as Administrator)'
+}
+if (-not [Environment]::Is64BitOperatingSystem) {
+    Fail 'lattice-host needs 64-bit Windows'
+}
+
+$Token = $env:LATTICE_JOIN_TOKEN
+if ([string]::IsNullOrWhiteSpace($Token)) {
+    Fail 'set $env:LATTICE_JOIN_TOKEN to a join token from Lattice (Servers → Add server) first'
+}
+$Api = $env:LATTICE_API_URL
+if ([string]::IsNullOrWhiteSpace($Api)) { $Api = 'https://lattice-api.appleby.cloud' }
+$Api = $Api.TrimEnd('/')
+if ($Api -notmatch '^https?://') { Fail "LATTICE_API_URL must start with http:// or https:// (got '$Api')" }
+
+$Version = $env:LATTICE_HOST_VERSION
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Base = "https://github.com/$Repo/releases/latest/download"
+    $Label = 'latest'
+} else {
+    if ($Version -notmatch '^v\d+\.\d+\.\d+$') { Fail "LATTICE_HOST_VERSION must look like v1.2.3 (got '$Version')" }
+    $Base = "https://github.com/$Repo/releases/download/$Version"
+    $Label = $Version
+}
+
+# ---- download and verify ----
+
+$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("lattice-host-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Tmp | Out-Null
+try {
+    $TmpExe = Join-Path $Tmp $Asset
+    $TmpSum = "$TmpExe.sha256"
+
+    Step "Downloading lattice-host ($Label)"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/$Asset" -OutFile $TmpExe
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/$Asset.sha256" -OutFile $TmpSum
+    } catch {
+        Fail "download failed from $Base : $($_.Exception.Message)"
+    }
+
+    # The .sha256 file is "<hex>  lattice-host_windows_amd64.exe".
+    $Expected = ((Get-Content -Raw $TmpSum).Trim() -split '\s+')[0].ToLowerInvariant()
+    if ($Expected -notmatch '^[0-9a-f]{64}$') { Fail 'the release checksum file is malformed' }
+    $Actual = (Get-FileHash -Algorithm SHA256 -Path $TmpExe).Hash.ToLowerInvariant()
+    if ($Actual -ne $Expected) {
+        Fail "checksum mismatch: expected $Expected, got $Actual. Nothing was installed."
+    }
+    Step 'Checksum verified'
+
+    # ---- install ----
+
+    $Existing = Get-Service -Name 'lattice-host' -ErrorAction SilentlyContinue
+    if ($Existing -and $Existing.Status -ne 'Stopped') {
+        Step 'Stopping the existing lattice-host service'
+        & $ExePath service stop | Out-Host
+        if ($LASTEXITCODE -ne 0) { Stop-Service -Name 'lattice-host' -Force }
+    }
+
+    Step "Installing to $InstallDir"
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item -Force -Path $TmpExe -Destination $ExePath
+} finally {
+    Remove-Item -Recurse -Force -Path $Tmp -ErrorAction SilentlyContinue
+}
+
+# ---- enrol and start ----
+
+Step "Joining $Api"
+& $ExePath join --api $Api --token $Token
+if ($LASTEXITCODE -ne 0) {
+    Fail 'join failed (the token may be used or expired: create a new one in Lattice and run this again)'
+}
+
+Step 'Installing the service'
+& $ExePath service install --no-start
+if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+
+# The service runs as the virtual account NT SERVICE\LatticeHost, which only
+# exists once the service does. It reads Hyper-V, performance counters and
+# event logs, so it joins those local groups. Groups are found by well-known
+# SID so a localised Windows works too.
+$ServiceAccount = 'NT SERVICE\LatticeHost'
+$Groups = @(
+    @{ Sid = 'S-1-5-32-578'; Name = 'Hyper-V Administrators' },
+    @{ Sid = 'S-1-5-32-558'; Name = 'Performance Monitor Users' },
+    @{ Sid = 'S-1-5-32-573'; Name = 'Event Log Readers' }
+)
+Step "Granting $ServiceAccount read access (local groups)"
+foreach ($g in $Groups) {
+    $group = Get-LocalGroup -SID $g.Sid -ErrorAction SilentlyContinue
+    if (-not $group) {
+        Write-Host "warning: local group '$($g.Name)' not found (is Hyper-V installed?)" -ForegroundColor Yellow
+        continue
+    }
+    try {
+        Add-LocalGroupMember -SID $g.Sid -Member $ServiceAccount -ErrorAction Stop
+    } catch [Microsoft.PowerShell.Commands.MemberExistsException] {
+        # already a member: re-running the installer is fine
+    } catch {
+        Fail "could not add $ServiceAccount to '$($group.Name)': $($_.Exception.Message)"
+    }
+}
+
+# join wrote host.yaml and host-token.bin (DPAPI, machine scope) here.
+# SYSTEM and Administrators get full control, the service account modify,
+# nobody else anything.
+$DataDir = Join-Path $env:ProgramData 'Lattice'
+Step "Restricting $DataDir"
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not set the ACL on $DataDir" }
+
+Step 'Starting the service'
+& $ExePath service start
+if ($LASTEXITCODE -ne 0) { Fail 'service start failed (see the Application event log, source lattice-host)' }
+
+Remove-Item Env:\LATTICE_JOIN_TOKEN -ErrorAction SilentlyContinue
+Write-Host ''
+Write-Host 'lattice-host is installed and running. It appears in Lattice under Servers within a minute.' -ForegroundColor Green

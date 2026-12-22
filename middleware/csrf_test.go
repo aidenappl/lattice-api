@@ -122,6 +122,8 @@ func TestCSRFExemptPaths(t *testing.T) {
 		"/auth/login",
 		"/auth/refresh",
 		"/ws/worker",
+		"/ws/host",
+		"/api/hosts/join",
 		"/api/deploy/123",
 		"/api/automations/abc123",
 		"/auth/sso/callback",

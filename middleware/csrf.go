@@ -68,7 +68,7 @@ func CSRFMiddleware(next http.Handler) http.Handler {
 		// /api/automations/{token} is exempt for the same reason as /api/deploy/:
 		// it is called by CI with no cookie, and its only authentication is the
 		// token in the path. Without this every automation webhook would 403.
-		if path == "/auth/login" || path == "/auth/refresh" || path == "/ws/worker" || strings.HasPrefix(path, "/api/deploy/") || strings.HasPrefix(path, "/api/automations/") || path == "/auth/sso/callback" || path == "/auth/sso/backchannel-logout" {
+		if path == "/auth/login" || path == "/auth/refresh" || path == "/ws/worker" || path == "/ws/host" || path == "/api/hosts/join" || strings.HasPrefix(path, "/api/deploy/") || strings.HasPrefix(path, "/api/automations/") || path == "/auth/sso/callback" || path == "/auth/sso/backchannel-logout" {
 			next.ServeHTTP(w, r)
 			return
 		}

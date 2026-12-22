@@ -20,9 +20,29 @@ import (
 )
 
 const (
-	UserContextKey   contextKey = "user"
-	latticeTokenName            = "lattice-access-token"
+	UserContextKey       contextKey = "user"
+	AuthMethodContextKey contextKey = "auth_method"
+	latticeTokenName                = "lattice-access-token"
 )
+
+// How DualAuthMiddleware authenticated a request. RequireSessionAdmin admits
+// only the browser-session methods.
+const (
+	AuthMethodJWTHeader = "jwt_header"
+	AuthMethodSSO       = "sso_session"
+	AuthMethodJWTCookie = "jwt_cookie"
+	AuthMethodAPIToken  = "api_token"
+)
+
+// GetAuthMethodFromContext returns how the request was authenticated, or "".
+func GetAuthMethodFromContext(ctx context.Context) string {
+	m, _ := ctx.Value(AuthMethodContextKey).(string)
+	return m
+}
+
+func withAuthMethod(r *http.Request, method string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), AuthMethodContextKey, method))
+}
 
 // GetUserFromContext returns the authenticated user injected by DualAuthMiddleware.
 func GetUserFromContext(ctx context.Context) (*structs.User, bool) {
@@ -52,7 +72,7 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 		// Try Lattice JWT from Authorization header
 		if bearerToken != "" {
 			if user := validateLatticeToken(r.Context(), bearerToken); user != nil {
-				next.ServeHTTP(w, withUser(w, r, user))
+				next.ServeHTTP(w, withUser(w, withAuthMethod(r, AuthMethodJWTHeader), user))
 				return
 			}
 		}
@@ -68,7 +88,7 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 			}
 			if err == nil {
 				if user := sessionUser(s); user != nil {
-					next.ServeHTTP(w, withUser(w, r.WithContext(oidcsession.WithSession(r.Context(), s)), user))
+					next.ServeHTTP(w, withUser(w, withAuthMethod(r.WithContext(oidcsession.WithSession(r.Context(), s)), AuthMethodSSO), user))
 					return
 				}
 			} else if !errors.Is(err, oidcsession.ErrNoSession) && !errors.Is(err, oidcsession.ErrSessionEnded) {
@@ -79,7 +99,7 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 		// Try Lattice JWT from cookie
 		if cookie, err := r.Cookie(latticeTokenName); err == nil && cookie.Value != "" {
 			if user := validateLatticeToken(r.Context(), cookie.Value); user != nil {
-				next.ServeHTTP(w, withUser(w, r, user))
+				next.ServeHTTP(w, withUser(w, withAuthMethod(r, AuthMethodJWTCookie), user))
 				return
 			}
 		}
@@ -91,7 +111,7 @@ func DualAuthMiddleware(next http.Handler) http.Handler {
 					responder.SendError(w, http.StatusForbidden, "api token scope does not permit this operation")
 					return
 				}
-				next.ServeHTTP(w, withUser(w, r, user))
+				next.ServeHTTP(w, withUser(w, withAuthMethod(r, AuthMethodAPIToken), user))
 				return
 			}
 		}
@@ -127,6 +147,21 @@ func RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// RequireSessionAdmin requires an admin authenticated by a person's own
+// credentials: a local JWT (header or cookie) or an SSO session, never a
+// long-lived API token (APL-923: server enrolment and server settings are
+// for humans). An API token, even an admin's, gets 403 error_code 4031.
+func RequireSessionAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		switch GetAuthMethodFromContext(r.Context()) {
+		case AuthMethodJWTHeader, AuthMethodJWTCookie, AuthMethodSSO:
+			next(w, r)
+		default:
+			responder.SendErrorWithCode(w, http.StatusForbidden, "requires a signed-in admin", 4031)
+		}
+	})
 }
 
 // RequireEditor wraps a handler to require the authenticated user has admin or editor role.
@@ -328,4 +363,24 @@ func extractBearerToken(r *http.Request) string {
 		return ""
 	}
 	return parts[1]
+}
+
+// HostTokenAuth validates a lattice-host token from X-Host-Token (or ?token=
+// on a WebSocket upgrade only) and returns its server id (APL-923).
+func HostTokenAuth(r *http.Request) (int, bool) {
+	token := r.Header.Get("X-Host-Token")
+	if token == "" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		token = r.URL.Query().Get("token")
+	}
+	if token == "" {
+		return 0, false
+	}
+	ht, err := query.GetActiveHostTokenByHash(db.DB, tools.HashToken(token))
+	if err != nil || ht == nil {
+		return 0, false
+	}
+	if err := query.TouchHostToken(db.DB, ht.ID); err != nil {
+		logger.WarnCtx(r.Context(), "auth", "could not record host token use", logger.F{"host_token_id": ht.ID, "server_id": ht.ServerID, "error": err})
+	}
+	return ht.ServerID, true
 }
