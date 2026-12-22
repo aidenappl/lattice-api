@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/smtp"
@@ -75,17 +76,54 @@ func LoadConfig() *SMTPConfig {
 	return cfg
 }
 
-// doSend sends an email with the given subject and HTML body.
+// doSend sends an alert email through the configured provider(s). The
+// settings table decides whether alert email is on and who gets it, for
+// every provider; MAIL_PROVIDER decides how it leaves.
 func doSend(subject, htmlBody string) error {
 	cfg := LoadConfig()
-	if !cfg.Enabled || cfg.Host == "" || cfg.Recipients == "" {
-		return fmt.Errorf("SMTP not configured or disabled")
-	}
+	return dispatch(context.Background(), cfg, subject, htmlBody)
+}
 
-	recipients := strings.Split(cfg.Recipients, ",")
-	for i := range recipients {
-		recipients[i] = strings.TrimSpace(recipients[i])
+// dispatch sends through the provider MAIL_PROVIDER picks.
+func dispatch(ctx context.Context, cfg *SMTPConfig, subject, htmlBody string) error {
+	if !cfg.Enabled || cfg.Recipients == "" {
+		return fmt.Errorf("email alerts not configured or disabled")
 	}
+	switch Provider() {
+	case ProviderCourier:
+		return courierSend(ctx, cfg, subject, htmlBody)
+	case ProviderBoth:
+		// SMTP is what delivers; Courier's copy is the shadow capture, so
+		// its failure is logged, never returned.
+		err := smtpSend(cfg, subject, htmlBody)
+		if cerr := courierSend(ctx, cfg, subject, htmlBody); cerr != nil && !errors.Is(cerr, ErrSuppressed) {
+			logger.WarnCtx(ctx, "mailer", "courier shadow send failed", logger.F{"error": cerr, "subject": subject})
+		}
+		return err
+	default:
+		return smtpSend(cfg, subject, htmlBody)
+	}
+}
+
+// splitRecipients turns the comma-separated recipient setting into
+// addresses.
+func splitRecipients(s string) []string {
+	out := []string{}
+	for _, r := range strings.Split(s, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// sendSMTP is the original SMTP path, kept selectable for the 30-day
+// fallback after the cutover.
+func sendSMTP(cfg *SMTPConfig, subject, htmlBody string) error {
+	if cfg.Host == "" {
+		return fmt.Errorf("SMTP not configured")
+	}
+	recipients := splitRecipients(cfg.Recipients)
 
 	from := cfg.FromEmail
 	if cfg.FromName != "" {
@@ -108,6 +146,12 @@ func doSend(subject, htmlBody string) error {
 	return smtp.SendMail(addr, auth, cfg.FromEmail, recipients, []byte(msg))
 }
 
+// smtpSend and courierSend are the two transports; tests replace them.
+var (
+	smtpSend    = sendSMTP
+	courierSend = sendCourier
+)
+
 // SendSync sends an email synchronously and returns any error.
 func SendSync(subject, body string) error {
 	return doSend(subject, renderEmail(subject, body))
@@ -118,7 +162,11 @@ func Send(subject, body string) {
 	go func() {
 		defer logger.Recover("mailer.send", logger.F{"subject": subject})
 		ctx := monitor.WithJobID(context.Background(), monitor.NewJobID())
-		if err := doSend(subject, renderEmail(subject, body)); err != nil {
+		if err := doSend(subject, renderEmail(subject, body)); errors.Is(err, ErrSuppressed) {
+			// Not a failure to retry or alert on: Courier refused every
+			// recipient because they bounced or complained before.
+			logger.WarnCtx(ctx, "mailer", "every recipient is suppressed", logger.F{"error": err, "subject": subject})
+		} else if err != nil {
 			logger.ErrorCtx(ctx, "mailer", "failed to send email", logger.F{"error": err, "subject": subject})
 		} else {
 			logger.InfoCtx(ctx, "mailer", "email sent", logger.F{"subject": subject})
