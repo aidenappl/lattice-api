@@ -7,27 +7,28 @@ import (
 
 // Server is a physical host running lattice-host (APL-923).
 type Server struct {
-	ID                 int             `json:"id"`
-	Name               string          `json:"name"`
-	Hostname           string          `json:"hostname"`
-	OSFamily           *string         `json:"os_family"`
-	OSVersion          *string         `json:"os_version"`
-	Build              *string         `json:"build"`
-	UBR                *int            `json:"ubr"`
-	Edition            *string         `json:"edition"`
-	Hypervisor         *string         `json:"hypervisor"`
-	AgentVersion       *string         `json:"agent_version"`
-	Capabilities       json.RawMessage `json:"capabilities"`
-	WritableModules    json.RawMessage `json:"writable_modules"`
-	Status             string          `json:"status"`
-	LastSeenAt         *time.Time      `json:"last_seen_at"`
-	CPUOvercommitRatio float64         `json:"cpu_overcommit_ratio"`
-	RAMReserveMB       int             `json:"ram_reserve_mb"`
-	VMStoragePath      *string         `json:"vm_storage_path"`
-	VMVSwitch          *string         `json:"vm_vswitch"`
-	MaintenanceUntil   *time.Time      `json:"maintenance_until"`
-	UpdatedAt          time.Time       `json:"updated_at"`
-	CreatedAt          time.Time       `json:"created_at"`
+	ID                       int             `json:"id"`
+	Name                     string          `json:"name"`
+	Hostname                 string          `json:"hostname"`
+	OSFamily                 *string         `json:"os_family"`
+	OSVersion                *string         `json:"os_version"`
+	Build                    *string         `json:"build"`
+	UBR                      *int            `json:"ubr"`
+	Edition                  *string         `json:"edition"`
+	Hypervisor               *string         `json:"hypervisor"`
+	AgentVersion             *string         `json:"agent_version"`
+	Capabilities             json.RawMessage `json:"capabilities"`
+	WritableModules          json.RawMessage `json:"writable_modules"`
+	Status                   string          `json:"status"`
+	LastSeenAt               *time.Time      `json:"last_seen_at"`
+	CPUOvercommitRatio       float64         `json:"cpu_overcommit_ratio"`
+	RAMReserveMB             int             `json:"ram_reserve_mb"`
+	VMStoragePath            *string         `json:"vm_storage_path"`
+	VMVSwitch                *string         `json:"vm_vswitch"`
+	MaintenanceUntil         *time.Time      `json:"maintenance_until"`
+	AgentProvisioningEnabled bool            `json:"agent_provisioning_enabled"`
+	UpdatedAt                time.Time       `json:"updated_at"`
+	CreatedAt                time.Time       `json:"created_at"`
 }
 
 // Server status values.

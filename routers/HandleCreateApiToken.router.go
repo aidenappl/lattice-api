@@ -43,10 +43,14 @@ func HandleCreateApiToken(w http.ResponseWriter, r *http.Request) {
 	// rejected so a caller can't mint a token whose scope is silently ignored.
 	normalizedScopes, ok := middleware.NormalizeApiTokenScopes(body.Scopes)
 	if !ok {
-		responder.SendError(w, http.StatusBadRequest, "invalid scopes: allowed values are read, write, admin (comma-separated)")
+		responder.SendError(w, http.StatusBadRequest, "invalid scopes: allowed values are read, write, admin, servers:read, vms:read, vms:plan, vms:create, vms:destroy:own (comma-separated)")
 		return
 	}
 	body.Scopes = normalizedScopes
+	if status, msg := apiTokenMintAllowed(r, body.Scopes); status != 0 {
+		responder.SendErrorWithCode(w, status, msg, 4031)
+		return
+	}
 
 	var expiresAt *time.Time
 	switch strings.ToLower(body.ExpiresIn) {
@@ -97,4 +101,23 @@ func HandleCreateApiToken(w http.ResponseWriter, r *http.Request) {
 		"inserted_at":  token.InsertedAt,
 		"updated_at":   token.UpdatedAt,
 	}, "api token created")
+}
+
+// apiTokenMintAllowed stops self-escalation (APL-929): a token carrying any
+// resource scope (servers:*, vms:*) may only be minted by an admin signed in
+// by browser session, never through an API token, so no agent can mint
+// itself VM access. Plain read/write/admin tokens mint as before (editor+,
+// any credential: lattice-mcp's lattice_create_api_token relies on it).
+// Returns 0 when allowed, else the status and message (error_code 4031).
+func apiTokenMintAllowed(r *http.Request, scopes *string) (int, string) {
+	if scopes == nil || !strings.Contains(*scopes, ":") {
+		return 0, ""
+	}
+	if !middleware.IsSessionAuth(r.Context()) {
+		return http.StatusForbidden, "tokens with servers:* or vms:* scopes require a signed-in admin"
+	}
+	if u, ok := middleware.GetUserFromContext(r.Context()); !ok || u == nil || u.Role != "admin" {
+		return http.StatusForbidden, "tokens with servers:* or vms:* scopes require a signed-in admin"
+	}
+	return 0, ""
 }

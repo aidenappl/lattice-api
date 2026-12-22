@@ -38,6 +38,7 @@ type VM struct {
 	ProvisioningAt   *time.Time      `json:"provisioning_at"`
 	OnlineAt         *time.Time      `json:"online_at"`
 	DestroyedAt      *time.Time      `json:"destroyed_at"`
+	FailedAt         *time.Time      `json:"failed_at"`
 	UpdatedAt        time.Time       `json:"updated_at"`
 	CreatedAt        time.Time       `json:"created_at"`
 }

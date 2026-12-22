@@ -2,7 +2,9 @@ package routers
 
 import (
 	"encoding/json"
+
 	"errors"
+	"github.com/aidenappl/lattice-api/logger"
 	"io"
 	"net/http"
 	"strconv"
@@ -28,21 +30,66 @@ func vmActor(r *http.Request) VMActor {
 	if id, ok := middleware.GetAPITokenIDFromContext(r.Context()); ok {
 		a.TokenID = &id
 	}
-	if s := strings.TrimSpace(r.Header.Get("X-Agent-Session")); s != "" {
-		if len(s) > 128 {
-			s = s[:128]
-		}
+	a.Scopes, a.IsToken = middleware.GetAPITokenScopesFromContext(r.Context())
+	if s := SanitizeAgentSession(r.Header.Get("X-Agent-Session")); s != "" {
 		a.AgentSession = &s
 	}
 	return a
+}
+
+// vmAuditDetails is the audit row's details for a VM write: who (token,
+// agent session), why (reason, ref), from which plan, and the result.
+func vmAuditDetails(a VMActor, result string, extra map[string]any) *string {
+	d := map[string]any{"result": result}
+	if a.TokenID != nil {
+		d["api_token_id"] = *a.TokenID
+	}
+	if a.AgentSession != nil {
+		d["agent_session"] = *a.AgentSession
+	}
+	for k, v := range extra {
+		d[k] = v
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return nil
+	}
+	out := string(b)
+	return &out
+}
+
+// denyVM answers an operation's error. Agent refusals (41xx) are also
+// recorded: a vm.denied Monitor event with the code and an audit row.
+func denyVM(w http.ResponseWriter, r *http.Request, err error, op string, vmID *int, what string) {
+	if name := DenialName(err); name != "" {
+		a := vmActor(r)
+		fields := map[string]any{"code": name, "op": op}
+		if a.TokenID != nil {
+			fields["api_token_id"] = *a.TokenID
+		}
+		if vmID != nil {
+			fields["vm_id"] = *vmID
+		}
+		logger.EventCtx(r.Context(), logger.LevelWarn, "vm.denied", "vm", "vm operation denied", fields)
+		logAudit(r, "denied", "vm", vmID, vmAuditDetails(a, "denied", map[string]any{"op": op, "code": name}))
+	}
+	sendVMError(w, err, what)
 }
 
 // sendVMError answers with a VMError's status, or 500.
 func sendVMError(w http.ResponseWriter, err error, what string) {
 	var ve *VMError
 	if errors.As(err, &ve) {
+		code := ve.Code
+		if code == 0 {
+			code = 1000
+		}
 		if ve.Data != nil {
-			responder.SendErrorWithData(w, ve.Status, ve.Message, 1000, ve.Data)
+			responder.SendErrorWithData(w, ve.Status, ve.Message, code, ve.Data)
+			return
+		}
+		if ve.Code != 0 {
+			responder.SendErrorWithCode(w, ve.Status, ve.Message, code)
 			return
 		}
 		responder.SendError(w, ve.Status, ve.Message)
@@ -88,13 +135,17 @@ func (s *VMService) HandlePlanVM(w http.ResponseWriter, r *http.Request) {
 	if !decodeVMBody(w, r, &req) {
 		return
 	}
-	resp, err := s.Plan(r.Context(), vmActor(r), req)
+	actor := vmActor(r)
+	resp, err := s.Plan(r.Context(), actor, req)
 	if err != nil {
-		sendVMError(w, err, "failed to plan vm")
+		denyVM(w, r, err, "plan", nil, "failed to plan vm")
 		return
 	}
-	details := resp.Fit
-	logAudit(r, "plan", "vm", nil, &details)
+	extra := map[string]any{"fit": resp.Fit}
+	if resp.PlanID != nil {
+		extra["plan_id"] = *resp.PlanID
+	}
+	logAudit(r, "plan", "vm", nil, vmAuditDetails(actor, "ok", extra))
 	responder.New(w, resp, "vm planned")
 }
 
@@ -104,17 +155,27 @@ func (s *VMService) HandleCreateVM(w http.ResponseWriter, r *http.Request) {
 	if !decodeVMBody(w, r, &req) {
 		return
 	}
-	vm, created, err := s.Create(r.Context(), vmActor(r), req)
+	actor := vmActor(r)
+	vm, created, err := s.Create(r.Context(), actor, req)
 	if err != nil {
-		sendVMError(w, err, "failed to create vm")
+		denyVM(w, r, err, "create", nil, "failed to create vm")
 		return
 	}
 	if !created {
 		responder.New(w, vm, "vm already created from this plan")
 		return
 	}
-	details := req.Reason
-	logAudit(r, "create", "vm", &vm.ID, &details)
+	extra := map[string]any{"reason": req.Reason, "plan_id": req.PlanID}
+	if req.Ref != nil {
+		extra["ref"] = *req.Ref
+	}
+	logAudit(r, "create", "vm", &vm.ID, vmAuditDetails(actor, "created", extra))
+	if actor.IsToken {
+		logger.EventCtx(r.Context(), logger.LevelInfo, "vm.agent_create", "vm", "vm created by an api token", logger.F{
+			"vm_id": vm.ID, "server_id": vm.ServerID, "api_token_id": derefInt(actor.TokenID), "agent_session": derefStr(actor.AgentSession),
+			"vcpu": vm.VCPU, "ram_mb": vm.RAMMB, "disk_gb": vm.DiskGB,
+		})
+	}
 	responder.NewCreated(w, vm, "vm created")
 }
 
@@ -158,10 +219,10 @@ func (s *VMService) vmAction(w http.ResponseWriter, r *http.Request, action stri
 		return
 	}
 	if err := run(vm); err != nil {
-		sendVMError(w, err, "failed to "+action+" vm")
+		denyVM(w, r, err, action, &vm.ID, "failed to "+action+" vm")
 		return
 	}
-	logAudit(r, action, "vm", &vm.ID, nil)
+	logAudit(r, action, "vm", &vm.ID, vmAuditDetails(vmActor(r), "requested", nil))
 	if fresh, err := query.GetVM(db.DB, vm.ID); err == nil {
 		vm = fresh
 	}
@@ -210,4 +271,11 @@ func (s *VMService) HandleRetryVM(w http.ResponseWriter, r *http.Request) {
 // the VM's worker still runs stacks.
 func (s *VMService) HandleDestroyVM(w http.ResponseWriter, r *http.Request) {
 	s.vmAction(w, r, "delete", func(vm *structs.VM) error { return s.Destroy(r.Context(), vmActor(r), vm) })
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

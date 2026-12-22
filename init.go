@@ -199,6 +199,11 @@ func initApp() *appContext {
 	}
 	vmService := &routers.VMService{HostHub: hostHub, AdminHub: adminHub, Unifi: unifiClient,
 		OrchestratorURL: env.VMOrchestratorURL, SSHKeys: splitKeys(env.VMSSHAuthorizedKeys)}
+	// APL-929: API-token scopes, quotas, host share, kill switch (default
+	// off), rate limit and circuit breaker for agent-created VMs.
+	agentControls := &routers.AgentControls{}
+	vmService.Guard = agentControls.Guard
+	routers.AgentGuardControls = agentControls
 	serverHandler.VMs = vmService
 	routers.VMs = vmService
 	vmService.Run(context.Background())

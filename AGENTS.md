@@ -39,7 +39,9 @@ rows in this database.
   `db/migrations/030_servers.sql`), `server_metrics`, `server_vm_metrics`, `server_volume_metrics`,
   `server_alert_snoozes` (and `server_update_status.last_upgrade_at`, from
   `db/migrations/031_server_metrics.sql`; see *Servers* below), `vms` and `vm_plans` (from
-  `db/migrations/032_vms.sql`; see *VM provisioning* below), and the log/metric tables.
+  `db/migrations/032_vms.sql`; see *VM provisioning* below), `api_token_vm_quotas` and
+  `vm_agent_attempts` (and `vms.failed_at`, `servers.agent_provisioning_enabled`, from
+  `db/migrations/033_agent_vm_controls.sql`; see *Agent controls for VMs*), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -185,7 +187,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -479,6 +481,39 @@ token it cannot verify.
    scopes field (`middleware.NormalizeApiTokenScopes`) and rejects unknown values with a `400`.
    Enforcement lives in `DualAuthMiddleware` (`apiTokenScopeAllows`).
 
+   **Resource scopes (APL-929)** grant only their own surface:
+
+   | Scope | Grants |
+   |---|---|
+   | `read` / `write` / `admin` | as above; on VMs, **reads only** |
+   | `servers:read` | `GET /admin/servers…` and `GET /admin/updates`, nothing else |
+   | `vms:read` | `GET /admin/vms…` |
+   | `vms:plan` | `vms:read` + `POST /admin/vms/plan` |
+   | `vms:create` | `vms:plan` + create, and start/stop/resize/retry/destroy of VMs **this token** created |
+   | `vms:destroy:own` | `vms:read` + destroy VMs this token created (never with stacks) |
+
+   ⚠️ **The nil-scope exception stops at VMs.** A nil/empty, `read`, `write` or `admin` token may
+   read VMs but never plan, create, change or destroy one: those need the explicit `vms:*` scope.
+   `DualAuthMiddleware` defers every `/admin/vms` path to `middleware.RequireVMScope(op, …)`,
+   which wraps each `/vms` route (`TestVMRoutesAreScopeGated` fails on one without it) and answers
+   `403`, `error_code 4101`, `data {code: "scope_missing", needed}`. A token holding only
+   resource scopes reaches nothing outside them. The agent guard (*Agent controls* below)
+   re-checks the scope.
+
+   **No self-escalation through minting.** `POST /admin/api-tokens` stays `RequireEditor` for
+   plain `read`/`write`/`admin`/unrestricted tokens (lattice-mcp's `lattice_create_api_token`
+   uses it with a token), but a token carrying **any** `servers:*` or `vms:*` scope can only be
+   minted by an **admin signed in by browser session** (`apiTokenMintAllowed`; otherwise `403`,
+   `error_code 4031`), so no API token, of any scope, can mint itself VM access. Scopes of an
+   existing token cannot be changed (there is no route for it); if one is ever added, gate it the
+   same way.
+
+   **Session-only routes.** `RequireSessionAdmin` / `RequireSessionEditor` accept the role only
+   when a person signed in (local JWT or SSO session), never an API token (`403`, `error_code
+   4031`). Session admin: server enrolment and settings, agent VM provisioning switches, token VM
+   quotas. Session editor: server alert snoozes and maintenance (APL-929; they were
+   `RequireEditor`, so an editor's token could silence a host).
+
 ### Activity sink (`routers/activity_sink.go`, optional)
 
 When `ACTIVITY_REPORT_URL` is set (prod: `https://auth.appleby.cloud/internal/activity`), every
@@ -766,8 +801,8 @@ rules by name (dry run unless `--apply`; never edits or deletes). **Rules are cr
 with that script, not by a deploy.** Enable each one once every server reports the data it needs.
 
 **Snooze and maintenance.** `POST /admin/servers/{id}/snoozes {event, minutes | until, reason}`
-(editor, ≤ 30 days, server events only) silences one event for one server;
-`PUT /admin/servers/{id}/maintenance {until}` (editor, ≤ 14 days) silences all of them, `DELETE`
+(session editor, ≤ 30 days, server events only) silences one event for one server;
+`PUT /admin/servers/{id}/maintenance {until}` (session editor, ≤ 14 days) silences all of them, `DELETE`
 ends it. Both are audited. `GET /admin/servers/{id}/alerts` shows what holds now, each marked
 `snoozed`. Worker snoozes exist in the table (`worker_id`) for the web's later use; there is no
 route for them yet.
@@ -822,9 +857,67 @@ Inert until someone plans a VM.
   `GET /admin/anomalies`, and purging unused plans older than a day.
 - **Monitor events**: `vm.plan`, `vm.create`, `vm.failed`, `vm.destroy`, plus `vm.joined` and
   `vm.drift`.
-- **APL-931 (T8) hook:** `VMService.Guard(ctx, actor, op, spec)` runs before every operation;
-  `VMActor` carries the user, the API token id (`middleware.GetAPITokenIDFromContext`) and an
-  `X-Agent-Session` header. Agent scopes, quotas, the kill switch and rate limits go there.
+- **Guard:** `VMService.Guard(ctx, VMGuardRequest)` runs before every operation (create and
+  resize call it again inside their locked transaction, with the fit and the server's budgets).
+  `VMActor` carries the user, the API token id and scopes, and `X-Agent-Session`. Production uses
+  `AgentControls.Guard` (*Agent controls* below).
+
+### Agent controls for VMs (APL-929)
+
+`routers/vm_agent_guard.go` (`AgentControls`) applies to **API-token** requests only; people are
+bound by their role, the session-only routes and the fit. Nothing an agent says in chat raises
+what its token may do: the scopes, the quota and these limits are the ceiling, and every knob is
+editable only by a session admin (no API-token path, no MCP tool).
+
+Checks, in order: scope (above) → ownership (`vms.created_by_token_id` must be the token; a
+person's VM is never a token's) → for plan/create/retry the kill switch, then the circuit
+breaker → `ref` required on create → rate limit (create/retry) → quota and allowed images →
+host safety.
+
+- **Kill switch:** setting `vm.agent_provisioning_enabled` (**default off**) and
+  `servers.agent_provisioning_enabled` (default on). `GET|PUT /admin/settings/vm-agent-provisioning
+  {enabled, host_share?}` (GET admin, PUT session admin), `PUT /admin/servers/{id}/agent-provisioning
+  {enabled}` (session admin). Event `vm.agent_provisioning_toggled`. `"auto"` placement skips
+  servers with it off.
+- **Quota** (`api_token_vm_quotas`, `GET|PUT /admin/api-tokens/{id}/vm-quota`, PUT session admin;
+  a token without a row gets max_vms 1, max_vcpu 2, max_ram_mb 4096, max_disk_gb 40, any image,
+  no overcommit). Totals are over the token's VMs not destroyed; resize counts its growth.
+  Creates take `SELECT … FOR UPDATE` on the token's `api_tokens` row, so concurrent creates
+  cannot both fit.
+- **Host safety:** the fit already refuses RAM overcommit and the reserve; agents additionally
+  may not overcommit CPU unless `allow_overcommit`, and agent-created VMs on one server stay
+  within `vm.agent_host_share` (default 0.25) of its vCPU budget and of its RAM budget
+  (total − reserve).
+- **Rate limit:** 3 create/retry attempts per token per hour, refused ones included
+  (`vm_agent_attempts`, purged after a day).
+- **Circuit breaker:** 2 token-created VMs failing before they joined (`vms.failed_at`) within an
+  hour pause every agent plan/create/retry until the older failure is an hour old. Event
+  `vm.circuit_open` (`priority: P2`, at most hourly; service `lattice-api`), with an enabled P2
+  rule in `deploy/monitor-rules/server-alerts.json` (65-minute window); the state shows in
+  `GET /admin/settings/vm-agent-provisioning`.
+- **Audit:** every VM write and every refusal writes `audit_log` (`resource_type: vm`, action
+  `denied` for refusals) with details `{result, api_token_id, agent_session, reason, ref, plan_id,
+  code}`; the owning user is the row's user. `vms` keeps the token, session, reason, ref and
+  plan. Events: `vm.denied` (every refusal, with `code`), `vm.agent_create`.
+  `X-Agent-Session` is sanitised (letters, digits, `._:@/-`, ≤ 128 characters).
+- **Secrets:** responses never include worker tokens, seeds or keys; the console tail is
+  redacted by pattern.
+
+**Refusals** (`error_code`, `data.code`, `data`):
+
+| HTTP | error_code | data.code | data |
+|---|---|---|---|
+| 403 | 4101 | `scope_missing` | `needed` |
+| 403 | 4102 | `quota_exceeded` | `remaining {vms, vcpu, ram_mb, disk_gb}`, `exceeded` |
+| 403 | 4103 | `provisioning_disabled` | `scope` (`global` \| `server`), `server_id` |
+| 429 | 4104 | `rate_limited` | `retry_after` (seconds) |
+| 503 | 4105 | `circuit_open` | `until` |
+| 403 | 4106 | `not_owner` | — |
+| 409 | 4107 | `spec_drift` | `drift`, `plan` (people too) |
+| 410 | 4108 | `plan_expired` | `expired_at` (people too) |
+| 409 | 4109 | `host_limit` | `reason` (`cpu_overcommit` \| `agent_host_share`), `share`, `remaining` |
+| 400 | 4110 | `ref_required` | — |
+| 403 | 4111 | `image_not_allowed` | `allowed_images` |
 
 | Env var | Default | |
 |---|---|---|
@@ -1385,7 +1478,7 @@ Built directly from the registrations in `main.go`. `[E]` = wrapped in `RequireE
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET / POST | `/api-tokens` | `HandleListApiTokens` / `HandleCreateApiToken` `[E]` |
+| GET / POST | `/api-tokens` | `HandleListApiTokens` / `HandleCreateApiToken` `[E]`; a `servers:*`/`vms:*` scope needs a session admin (4031) |
 | DELETE | `/api-tokens/{id}` | `HandleDeleteApiToken` `[E]` |
 | GET | `/networks` | `HandleListAllNetworks` |
 | DELETE | `/networks/{id}` | `HandleDeleteNetworkByID` `[E]` |
@@ -1560,14 +1653,17 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | GET | `/servers/{id}/vms/{hv_id}/metrics` | `HandleGetServerVMMetrics` (`all` for every VM) |
 | GET | `/servers/{id}/forecast` | `HandleGetServerForecast` → `{volumes, ram, workers, window_days}` |
 | GET | `/servers/{id}/alerts` | `ServerHandler.HandleGetServerAlerts` → `{alerts, snoozes, maintenance_until, in_maintenance}` |
-| POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` `[E]` |
-| DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` `[E]` |
-| PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` `[E]` |
+| POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` — session editor (`RequireSessionEditor`) |
+| DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` — session editor |
+| PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` — session editor |
+| PUT | `/servers/{id}/agent-provisioning` | `HandleSetServerAgentProvisioning` — session admin `{enabled}` |
+| GET / PUT | `/settings/vm-agent-provisioning` | `HandleGetAgentProvisioning` `[A]` / `HandleSetAgentProvisioning` session admin `{enabled, host_share?}` |
+| GET / PUT | `/api-tokens/{id}/vm-quota` | `HandleGetVMQuota` `[A]` → quota + `used` / `HandleSetVMQuota` session admin |
 | GET | `/updates` | `HandleGetFleetUpdates` — fleet Updates page (servers and workers) |
-| GET | `/vms/presets` | `HandleGetVMPresets` |
+| GET | `/vms/presets` | `HandleGetVMPresets` (every `/vms` route is also wrapped in `RequireVMScope`; see *Auth model*) |
 | POST | `/vms/plan` | `VMService.HandlePlanVM` `[E]` → `{plan_id, fit, placement, detail, alternatives, spec, expires_at}` (`plan_id` null on `no_fit`) |
 | GET | `/vms` | `HandleListVMs` (`?server_id`, `?status=a,b`, `?include_destroyed=true`) |
-| POST | `/vms` | `VMService.HandleCreateVM` `[A]` `{plan_id, reason, ref?}`; 201, or 200 with the same VM on a repeat |
+| POST | `/vms` | `VMService.HandleCreateVM` `[A]` `{plan_id, reason, ref?}` (`ref` required for tokens); 201, or 200 with the same VM on a repeat |
 | GET | `/vms/{id}` | `HandleGetVM` — status, step, steps, error, drift, redacted console tail |
 | POST | `/vms/{id}/start`, `/stop`, `/resize`, `/retry` | `VMService.Handle*VM` `[A]` |
 | DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]`; 409 `data.stacks` when its worker has stacks |
@@ -2089,6 +2185,9 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # fleet updates, VM plan idempotency, steps, destroy-blocked stacks, plan purge
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run 'TestServer|TestUpdates|TestVMs' -v ./query/
+# APL-929: agent guard against real tables (kill switch, quota, rate limit, host share, circuit)
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run TestAgentGuardWithDB -v ./routers/
 docker rm -f lattice-it-db
 ```
 
