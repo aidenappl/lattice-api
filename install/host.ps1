@@ -90,12 +90,19 @@ try {
 
     # ---- install ----
 
-    $Existing = Get-Service -Name 'lattice-host' -ErrorAction SilentlyContinue
+    # The service is registered as LatticeHost (lattice-host service.Name).
+    $Existing = Get-Service -Name 'LatticeHost' -ErrorAction SilentlyContinue
     if ($Existing -and $Existing.Status -ne 'Stopped') {
-        Step 'Stopping the existing lattice-host service'
+        Step 'Stopping the existing LatticeHost service'
         & $ExePath service stop | Out-Host
-        if ($LASTEXITCODE -ne 0) { Stop-Service -Name 'lattice-host' -Force }
+        if ($LASTEXITCODE -ne 0) { Stop-Service -Name 'LatticeHost' -Force }
     }
+    # The SCM reports Stopped before the process has exited and released the
+    # exe (Waterfall: 'file in use' 2 s after the stop). Wait for it, then
+    # kill anything left so the copy below can replace the file.
+    Get-Process -Name 'lattice-host' -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    Get-Process -Name 'lattice-host' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
 
     Step "Installing to $InstallDir"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

@@ -711,7 +711,7 @@ returned once, valid 30 min). On the host, `irm <api>/install/host | iex` with
 `lattice-host_windows_amd64.exe` from the release (`/releases/latest/download/…`, **never
 api.github.com**), verify it against the `.sha256` asset, install to `C:\Program Files\Lattice Host\`,
 then `join --api … --token …` → `service install --no-start` → add `NT SERVICE\LatticeHost` to
-Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) → restrict
+On a re-install it stops `LatticeHost` and waits (30 s) for the `lattice-host` process to exit, killing any leftover, before replacing the exe. Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) → restrict
 `C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify; on the directory
 only, **never `/T`**: that left the files `join` wrote with an empty DACL and the service exited 1)
 → `icacls "$DataDir\*" /reset /T` so those files inherit → `service start` → wait 5 s and fail

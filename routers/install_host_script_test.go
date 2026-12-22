@@ -69,6 +69,24 @@ func TestInstallHostScriptContract(t *testing.T) {
 	if !strings.Contains(script, "if ($IsDomainController) {\n    # LocalSystem already reads") {
 		t.Error("install/host.ps1 must skip the local-group step on a domain controller")
 	}
+	// Re-install (APL-927): stop the right service, wait for the process to
+	// release the exe, kill leftovers, all before the copy.
+	if strings.Contains(script, "-Name 'lattice-host' -E") && strings.Contains(script, "Get-Service -Name 'lattice-host'") {
+		t.Error("install/host.ps1 looks up the service as lattice-host; it is registered as LatticeHost")
+	}
+	copyAt := strings.Index(script, "Copy-Item -Force -Path $TmpExe")
+	for _, want := range []string{
+		"Get-Service -Name 'LatticeHost'",
+		"Get-Process -Name 'lattice-host' -ErrorAction SilentlyContinue | Wait-Process -Timeout 30",
+		"Get-Process -Name 'lattice-host' -ErrorAction SilentlyContinue | Stop-Process -Force",
+	} {
+		i := strings.Index(script, want)
+		if i < 0 {
+			t.Errorf("install/host.ps1 is missing %q", want)
+		} else if copyAt >= 0 && i > copyAt {
+			t.Errorf("install/host.ps1 must run %q before copying the exe", want)
+		}
+	}
 	if strings.Contains(script, "api.github.com") {
 		t.Error("install/host.ps1 must not call the GitHub API (unauthenticated rate limit)")
 	}
