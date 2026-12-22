@@ -148,12 +148,28 @@ foreach ($g in $Groups) {
 $DataDir = Join-Path $env:ProgramData 'Lattice'
 Step "Restricting $DataDir"
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
+# The ACL goes on the directory only: /inheritance:r with /T stripped the
+# files join already wrote (host.yaml, host-token.bin) down to an empty DACL,
+# so the service could not read its config and exited 1. The files then
+# reset to inherit the directory's ACL.
+& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /Q | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "could not set the ACL on $DataDir" }
+if (Get-ChildItem -LiteralPath $DataDir -Force) {
+    & icacls.exe "$DataDir\*" /reset /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "could not reset the ACLs of the files in $DataDir" }
+}
 
 Step 'Starting the service'
 & $ExePath service start
 if ($LASTEXITCODE -ne 0) { Fail 'service start failed (see the Application event log, source lattice-host)' }
+# service start returns once the SCM accepted it; a service that cannot read
+# its config exits a moment later. Check it is still running.
+Start-Sleep -Seconds 5
+$svc = Get-Service -Name 'LatticeHost' -ErrorAction SilentlyContinue
+if (-not $svc -or $svc.Status -ne 'Running') {
+    $state = if ($svc) { $svc.Status } else { 'missing' }
+    Fail "the LatticeHost service is not running ($state): see the Application event log (source lattice-host) and $DataDir\logs\lattice-host.log"
+}
 
 Remove-Item Env:\LATTICE_JOIN_TOKEN -ErrorAction SilentlyContinue
 Write-Host ''

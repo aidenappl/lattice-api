@@ -34,6 +34,22 @@ func TestInstallHostScriptContract(t *testing.T) {
 			t.Errorf("install/host.ps1 is missing %q", want)
 		}
 	}
+	// Sterling (APL-931): /T with /inheritance:r left join's files with an
+	// empty DACL. The ACL goes on the directory; the files reset to inherit;
+	// the installer checks the service stays up.
+	for _, line := range strings.Split(script, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "/inheritance:r") && strings.Contains(line, " /T") {
+			t.Errorf("install/host.ps1 applies /inheritance:r recursively (/T): %s", strings.TrimSpace(line))
+		}
+	}
+	for _, want := range []string{`"$DataDir\*" /reset /T`, "Get-Service -Name 'LatticeHost'", "-ne 'Running'"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install/host.ps1 is missing %q", want)
+		}
+	}
+	if strings.Index(script, "/reset /T") > strings.Index(script, "service start") {
+		t.Error("install/host.ps1 must reset the files' ACLs before starting the service")
+	}
 	if strings.Contains(script, "api.github.com") {
 		t.Error("install/host.ps1 must not call the GitHub API (unauthenticated rate limit)")
 	}
