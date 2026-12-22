@@ -14,7 +14,7 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
+	n, patch := 0, 0
 	for _, line := range strings.Split(string(src), "\n") {
 		if strings.Contains(line, `HandleFunc("/vms`) {
 			n++
@@ -28,6 +28,19 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 				t.Errorf("%s is not session-only: %s", h, strings.TrimSpace(line))
 			}
 		}
+		// APL-931: patching, rebooting and rearming a host is session admin only.
+		for _, h := range []string{"HandlePlanRollingPatch", "HandleRunRollingPatch", "HandlePlanPatch", "HandleRunPatch",
+			"HandlePlanRearm", "HandleRunRearm"} {
+			if strings.Contains(line, "."+h+")") {
+				patch++
+				if !strings.Contains(line, "middleware.RequireSessionAdmin(") {
+					t.Errorf("%s is not session-admin only: %s", h, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+	if patch != 6 {
+		t.Errorf("found %d patch/rearm routes, want 6", patch)
 	}
 	if n < 9 {
 		t.Errorf("found %d /vms routes, want at least 9", n)
