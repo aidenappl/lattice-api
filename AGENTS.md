@@ -715,7 +715,10 @@ Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) 
 `C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify; on the directory
 only, **never `/T`**: that left the files `join` wrote with an empty DACL and the service exited 1)
 → `icacls "$DataDir\*" /reset /T` so those files inherit → `service start` → wait 5 s and fail
-unless `LatticeHost` is Running.
+unless `LatticeHost` is Running. **Domain controllers** (`Win32_ComputerSystem.DomainRole` ≥ 4) have no
+local groups and AD refuses the virtual account in its builtin groups (error 87), so there the
+service runs as **LocalSystem** (`service install --account LocalSystem`, `sc.exe config` fallback),
+the group step is skipped and the ACL has no LatticeHost ACE; the installer prints a warning.
 `TestInstallHostScriptContract` pins the asset names and step order. `join` calls
 `POST /api/hosts/join {join_token, hostname, os_family, os_version, hypervisor, agent_version}` →
 `{success, message, data: {server_id, host_token}}`; 401 for a bad/used/expired token, 400 for a
@@ -907,7 +910,10 @@ Inert until someone plans a VM.
   after a success; a failure cancels the rest.
 - **Telemetry:** every step emits `server.patch.<step>` (service `lattice-api`; `status` started /
   ok / failed / skipped; `kind` patch or rearm) and the end `server.patch.finished` (`priority` on
-  failure). Plans, starts and the outcome are in audit_log (`patch_plan`, `patch_start`,
+  failure). `deploy/monitor-rules/server-alerts.json` has one enabled rule per failing
+  `data.status` of `server.patch.finished`: `failed_host_unreachable`, `failed_vms_not_back`,
+  `interrupted` (P1) and `failed`, `failed_blocked` (P2), 10-minute window, 1 h cooldown,
+  pinned by `TestRuleCatalogue`. Plans, starts and the outcome are in audit_log (`patch_plan`, `patch_start`,
   `patch_<status>`, likewise `rearm_*`). Host jobs use ids `srvop-<op>-<step>-<hex>`, routed by
   `ServerOps.OnJobStatus` before the VM service.
 - Reads: `GET /admin/servers/operations?server_id=&status=` and `/operations/{op_id}`.

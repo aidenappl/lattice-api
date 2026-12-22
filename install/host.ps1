@@ -112,9 +112,26 @@ if ($LASTEXITCODE -ne 0) {
     Fail 'join failed (the token may be used or expired: create a new one in Lattice and run this again)'
 }
 
+# A domain controller (DomainRole 4 backup, 5 primary) has no local groups,
+# and AD refuses NT SERVICE\LatticeHost in its builtin groups (error 87), so
+# the virtual account could not read Hyper-V. On a DC the agent runs as
+# LocalSystem instead; member servers and standalone hosts are unchanged.
+$IsDomainController = (Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4
+
 Step 'Installing the service'
-& $ExePath service install --no-start
-if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+if ($IsDomainController) {
+    Write-Host 'warning: domain controller: the agent runs as LocalSystem, since DCs have no local groups for a virtual account' -ForegroundColor Yellow
+    & $ExePath service install --no-start --account LocalSystem
+    if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+    $startName = (Get-CimInstance Win32_Service -Filter "Name='LatticeHost'").StartName
+    if ($startName -ne 'LocalSystem') {
+        & sc.exe config LatticeHost obj= LocalSystem | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail 'could not set the LatticeHost service to run as LocalSystem' }
+    }
+} else {
+    & $ExePath service install --no-start
+    if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+}
 
 # The service runs as the virtual account NT SERVICE\LatticeHost, which only
 # exists once the service does. It reads Hyper-V, performance counters and
@@ -126,7 +143,12 @@ $Groups = @(
     @{ Sid = 'S-1-5-32-558'; Name = 'Performance Monitor Users' },
     @{ Sid = 'S-1-5-32-573'; Name = 'Event Log Readers' }
 )
-Step "Granting $ServiceAccount read access (local groups)"
+if ($IsDomainController) {
+    # LocalSystem already reads Hyper-V, counters and event logs.
+    $Groups = @()
+} else {
+    Step "Granting $ServiceAccount read access (local groups)"
+}
 foreach ($g in $Groups) {
     $group = Get-LocalGroup -SID $g.Sid -ErrorAction SilentlyContinue
     if (-not $group) {
@@ -152,7 +174,10 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 # files join already wrote (host.yaml, host-token.bin) down to an empty DACL,
 # so the service could not read its config and exited 1. The files then
 # reset to inherit the directory's ACL.
-& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /Q | Out-Null
+# On a DC the service is SYSTEM, which the first grant covers.
+$Grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+if (-not $IsDomainController) { $Grants += "${ServiceAccount}:(OI)(CI)M" }
+& icacls.exe $DataDir /inheritance:r /grant:r @Grants /Q | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "could not set the ACL on $DataDir" }
 if (Get-ChildItem -LiteralPath $DataDir -Force) {
     & icacls.exe "$DataDir\*" /reset /T /Q | Out-Null

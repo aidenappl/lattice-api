@@ -445,7 +445,12 @@ func TestRuleCatalogue(t *testing.T) {
 	}
 	seen := map[string][]string{}
 	names := map[string]bool{}
-	apiEventRules := map[string]string{"vm.circuit_open": P2}
+	// Keyed by event, or event/data.status for server.patch.finished (one
+	// rule per outcome, APL-931).
+	apiEventRules := map[string]string{"vm.circuit_open": P2,
+		"server.patch.finished/" + OPS_UNREACHABLE: P1, "server.patch.finished/" + OPS_VMS_NOT_BACK: P1,
+		"server.patch.finished/" + OPS_INTERRUPTED: P1, "server.patch.finished/" + OPS_FAILED: P2,
+		"server.patch.finished/" + OPS_BLOCKED: P2}
 	apiSeen := map[string]int{}
 	for _, r := range doc.Rules {
 		if names[r.Name] {
@@ -453,13 +458,17 @@ func TestRuleCatalogue(t *testing.T) {
 		}
 		names[r.Name] = true
 		// Rules for events lattice-api emits itself (service lattice-api), not
-		// the server evaluator: APL-929's agent circuit breaker.
-		if want, ok := apiEventRules[r.Event]; ok {
-			apiSeen[r.Event]++
-			filters := map[string]string{}
-			for _, f := range r.QueryFilters {
-				filters[f.Field] = f.Value
-			}
+		// the server evaluator: APL-929's circuit breaker, APL-931's patch runs.
+		filters := map[string]string{}
+		for _, f := range r.QueryFilters {
+			filters[f.Field] = f.Value
+		}
+		key := r.Event
+		if st := filters["data.status"]; st != "" {
+			key += "/" + st
+		}
+		if want, ok := apiEventRules[key]; ok {
+			apiSeen[key]++
 			if filters["service"] != "lattice-api" || filters["name"] != r.Event || r.Priority != want || !r.Enabled ||
 				r.CooldownSeconds <= 0 || !strings.Contains(r.Description, "https://lattice.appleby.cloud/") {
 				t.Errorf("%q: api event rule must filter service lattice-api and its name, be %s, enabled, with cooldown and link", r.Name, want)
@@ -470,7 +479,7 @@ func TestRuleCatalogue(t *testing.T) {
 			t.Errorf("rule %q is for %q, which the evaluator never emits", r.Name, r.Event)
 		}
 		seen[r.Event] = append(seen[r.Event], r.Priority)
-		filters := map[string]string{}
+		filters = map[string]string{}
 		for _, f := range r.QueryFilters {
 			if f.Operator != "eq" {
 				t.Errorf("%q: filter %s uses %q", r.Name, f.Field, f.Operator)
