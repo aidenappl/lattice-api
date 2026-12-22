@@ -116,6 +116,41 @@ Step 'Installing the service'
 & $ExePath service install --no-start
 if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
 
+# The service runs as the virtual account NT SERVICE\LatticeHost, which only
+# exists once the service does. It reads Hyper-V, performance counters and
+# event logs, so it joins those local groups. Groups are found by well-known
+# SID so a localised Windows works too.
+$ServiceAccount = 'NT SERVICE\LatticeHost'
+$Groups = @(
+    @{ Sid = 'S-1-5-32-578'; Name = 'Hyper-V Administrators' },
+    @{ Sid = 'S-1-5-32-558'; Name = 'Performance Monitor Users' },
+    @{ Sid = 'S-1-5-32-573'; Name = 'Event Log Readers' }
+)
+Step "Granting $ServiceAccount read access (local groups)"
+foreach ($g in $Groups) {
+    $group = Get-LocalGroup -SID $g.Sid -ErrorAction SilentlyContinue
+    if (-not $group) {
+        Write-Host "warning: local group '$($g.Name)' not found (is Hyper-V installed?)" -ForegroundColor Yellow
+        continue
+    }
+    try {
+        Add-LocalGroupMember -SID $g.Sid -Member $ServiceAccount -ErrorAction Stop
+    } catch [Microsoft.PowerShell.Commands.MemberExistsException] {
+        # already a member: re-running the installer is fine
+    } catch {
+        Fail "could not add $ServiceAccount to '$($group.Name)': $($_.Exception.Message)"
+    }
+}
+
+# join wrote host.yaml and host-token.bin (DPAPI, machine scope) here.
+# SYSTEM and Administrators get full control, the service account modify,
+# nobody else anything.
+$DataDir = Join-Path $env:ProgramData 'Lattice'
+Step "Restricting $DataDir"
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not set the ACL on $DataDir" }
+
 Step 'Starting the service'
 & $ExePath service start
 if ($LASTEXITCODE -ne 0) { Fail 'service start failed (see the Application event log, source lattice-host)' }
