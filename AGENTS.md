@@ -712,7 +712,10 @@ returned once, valid 30 min). On the host, `irm <api>/install/host | iex` with
 api.github.com**), verify it against the `.sha256` asset, install to `C:\Program Files\Lattice Host\`,
 then `join --api … --token …` → `service install --no-start` → add `NT SERVICE\LatticeHost` to
 Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) → restrict
-`C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify) → `service start`.
+`C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify; on the directory
+only, **never `/T`**: that left the files `join` wrote with an empty DACL and the service exited 1)
+→ `icacls "$DataDir\*" /reset /T` so those files inherit → `service start` → wait 5 s and fail
+unless `LatticeHost` is Running.
 `TestInstallHostScriptContract` pins the asset names and step order. `join` calls
 `POST /api/hosts/join {join_token, hostname, os_family, os_version, hypervisor, agent_version}` →
 `{success, message, data: {server_id, host_token}}`; 401 for a bad/used/expired token, 400 for a
@@ -861,6 +864,53 @@ Inert until someone plans a VM.
   resize call it again inside their locked transaction, with the fit and the server's budgets).
   `VMActor` carries the user, the API token id and scopes, and `X-Agent-Session`. Production uses
   `AgentControls.Guard` (*Agent controls* below).
+
+### Server patching and licence rearm (APL-931)
+
+`routers/server_patch_plan.go` (pure planner), `routers/server_ops.go` (`ServerOps`, the run) and
+`routers/HandleServerOps.router.go`; table `server_operations` (migration 034: plan, status, current
+`step`, JSON `steps` log, `report`). **Session admin only** (`RequireSessionAdmin`, pinned by
+`TestVMRoutesAreScopeGated`): no API token, so no agent or MCP tool, plans or runs one.
+
+- **Plan** (`POST /admin/servers/{id}/patch/plan`, `/rearm/plan`, or `POST /admin/servers/patch/plan
+  {server_ids}` for a rolling run): the updates to install (or the licence and rearms left),
+  `managed_vms` with their host state, the `workers` that go down (bound by `workers.server_id` or
+  living on the server's VMs) with their active stacks and managed databases, and for each stack
+  `movable`, `reasons` (named volumes, mounted volumes, no fitting target) and `targets` (connected
+  active workers on **another** server meeting its placement constraints). In a rolling run a target
+  on another server of the same run is flagged `in_rolling_set`, and a stack whose only targets are
+  there gets `only_targets_in_rolling_set`, so both servers are never planned down together.
+  `unmanaged_vms` are VMs Lattice does not manage: `host_reboot` does not consider them and they go
+  down with the host, so a running one sets `requires_unmanaged_ack`. `estimated_downtime` is rough
+  (VM shutdown + install/rearm + reboot + VM start). `blockers` lists every reason it cannot run;
+  `ready` is no blockers. A plan lives 15 minutes and runs once.
+- **v1 never moves stacks.** Any active stack or managed database left on an affected worker is a
+  blocker: the run is refused (`409`, `data.refusals` per server) until the operator moves them
+  (change the stack's worker and deploy). Automatic moves for stateless stacks are a follow-up.
+- **Run** (`POST /admin/servers/{id}/patch {plan_id, confirm_name, ack_unmanaged_vms?}`, same for
+  `/rearm`; rolling `POST /admin/servers/patch {rolling_id, confirm_names[], ack_unmanaged_vms?}`):
+  re-plans fresh and refuses on any blocker, a missing ack, a wrong server name, a used or expired
+  plan, or **another operation running or queued anywhere** (one at a time across the fleet). Steps
+  (`OpSteps`): `maintenance_on` (12 h) → `drain_check` (re-plan; a rolling run's later servers are
+  checked when their turn comes) → `vm_shutdown` (graceful `vm_stop` of running managed VMs) →
+  `updates_install` (the planned ids) or `licence_rearm` → `host_reboot` (`allow_running_vms`
+  never set; wait for the agent to drop) → `host_return` (agent reconnects, **30 min**) → `vm_start`
+  (the VMs it stopped; their workers reconnect, 20 min) → `verify` (asks for a fresh `host_updates`;
+  patch: reports `still_pending`; rearm: the licence expiry must be later than before) →
+  `maintenance_off`. `nothing_to_install` skips the reboot.
+- **Failure** (`FailureOutcome`): a drain refusal ends `failed_blocked` and turns maintenance off;
+  failures up to `host_reboot` end `failed` and restart the VMs it stopped, leaving maintenance on;
+  the agent not reconnecting ends `failed_host_unreachable` (**P1**) and the workers not returning
+  `failed_vms_not_back` (P1), both leaving maintenance **on** (never turned off silently); a rearm
+  whose expiry did not move ends `failed_verification` (P2). An API restart marks running and queued
+  operations `interrupted` (P1, maintenance left on). A rolling run starts the next server only
+  after a success; a failure cancels the rest.
+- **Telemetry:** every step emits `server.patch.<step>` (service `lattice-api`; `status` started /
+  ok / failed / skipped; `kind` patch or rearm) and the end `server.patch.finished` (`priority` on
+  failure). Plans, starts and the outcome are in audit_log (`patch_plan`, `patch_start`,
+  `patch_<status>`, likewise `rearm_*`). Host jobs use ids `srvop-<op>-<step>-<hex>`, routed by
+  `ServerOps.OnJobStatus` before the VM service.
+- Reads: `GET /admin/servers/operations?server_id=&status=` and `/operations/{op_id}`.
 
 ### Agent controls for VMs (APL-929)
 
@@ -1656,6 +1706,10 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` — session editor (`RequireSessionEditor`) |
 | DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` — session editor |
 | PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` — session editor |
+| POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin |
+| POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?}`; 409 `data.refusals` |
+| POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?}` — session admin |
+| GET | `/servers/operations`, `/servers/operations/{op_id}` | `HandleListServerOperations` / `HandleGetServerOperation` |
 | PUT | `/servers/{id}/agent-provisioning` | `HandleSetServerAgentProvisioning` — session admin `{enabled}` |
 | GET / PUT | `/settings/vm-agent-provisioning` | `HandleGetAgentProvisioning` `[A]` / `HandleSetAgentProvisioning` session admin `{enabled, host_share?}` |
 | GET / PUT | `/api-tokens/{id}/vm-quota` | `HandleGetVMQuota` `[A]` → quota + `used` / `HandleSetVMQuota` session admin |
@@ -1666,7 +1720,7 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/vms` | `VMService.HandleCreateVM` `[A]` `{plan_id, reason, ref?}` (`ref` required for tokens); 201, or 200 with the same VM on a repeat |
 | GET | `/vms/{id}` | `HandleGetVM` — status, step, steps, error, drift, redacted console tail |
 | POST | `/vms/{id}/start`, `/stop`, `/resize`, `/retry` | `VMService.Handle*VM` `[A]` |
-| DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]`; 409 `data.stacks` when its worker has stacks |
+| DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]` `?reason=` (required for tokens; stored as `vms.destroy_reason`, in audit and `vm.destroy`); 409 `data.stacks` when its worker has stacks |
 
 Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSRF-exempt) and
 `GET /install/host` (the PowerShell installer, rate-limit-exempt like `/install/runner`).
