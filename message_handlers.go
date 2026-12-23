@@ -725,18 +725,19 @@ func handleContainerHealthStatus(ctx context.Context, payload map[string]any) {
 }
 
 // handleContainerSync reconciles live Docker state sent every heartbeat.
-// It only writes to DB if the state differs from what is stored.
-func handleContainerSync(payload map[string]any) {
+// It only writes to DB if the state differs from what is stored. recovered
+// reports a container stored missing that the worker lists again (APL-963).
+func handleContainerSync(payload map[string]any) (recovered bool) {
 	containerName, _ := payload["container_name"].(string)
 	latticeStatus, _ := payload["status"].(string)
 	if containerName == "" || latticeStatus == "" {
-		return
+		return false
 	}
 	// containers.status is free text since migration 024, so an unexpected
 	// value from a newer or older runner is refused here rather than stored.
 	if !structs.ContainerStatus(latticeStatus).IsValid() {
 		logger.WarnCtx(context.Background(), "container", "sync ignored unknown status", logger.F{"container_name": containerName, "status": latticeStatus})
-		return
+		return false
 	}
 
 	c, err := containerNameCache.GetContainerByName(containerName)
@@ -747,7 +748,7 @@ func handleContainerSync(payload map[string]any) {
 		}
 		if err != nil {
 			// Container not managed by Lattice — ignore
-			return
+			return false
 		}
 	}
 
@@ -781,15 +782,17 @@ func handleContainerSync(payload map[string]any) {
 	}
 
 	if !changed {
-		return
+		return false
 	}
 
 	if _, err := query.UpdateContainer(db.DB, c.ID, req); err != nil {
 		logger.ErrorCtx(context.Background(), "container", "sync failed to update", logger.F{"container_name": containerName, "status": latticeStatus, "error": err})
 	} else {
 		containerNameCache.Invalidate(c.Name)
+		recovered = c.Status == string(structs.ContainerStatusMissing) && latticeStatus != c.Status
 		logger.DebugCtx(context.Background(), "container", "sync updated", logger.F{"container_name": containerName, "status": latticeStatus, "previous_status": c.Status})
 	}
+	return recovered
 }
 
 // isDatabaseContainerName reports whether a container is a managed database.

@@ -16,6 +16,7 @@ func TestMessageConstantsUnique(t *testing.T) {
 		MsgContainerStatus,
 		MsgContainerHealthStatus,
 		MsgContainerSync,
+		MsgContainerInventory,
 		MsgDeploymentProgress,
 		MsgDeploymentStatus,
 		MsgContainerLogs,

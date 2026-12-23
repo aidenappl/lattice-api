@@ -137,7 +137,7 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `structs/` | 20 `{Entity}.struct.go` domain types with `json` tags and pointer nullables. |
 | `socket/` | `hub.go` (WorkerHub + WorkerSession), `admin.go` (AdminHub + AdminSession with topic subscriptions), `handler.go` (WorkerHandler — upgrade, read/write pumps, ping/pong), `protocol.go` (all message-type constants + `Envelope`/`IncomingMessage`). |
 | `registry/client.go` | Docker Registry v2 HTTP client — `Ping`, `ListRepositories`, `ListTags`, `GetManifestDigest`. |
-| `healthscan/scanner.go` | Periodic worker-vs-DB reconciliation; emits `health_anomalies` to the admin hub. Includes `orphaned_database` / `orphaned_database_volume` from `db_sync` (`UpdateWorkerDatabaseOrphans`), and `low_disk` (`healthscan/low_disk.go`) from each online worker's latest heartbeat metrics (≤5 min old): free = `disk_total_mb − disk_used_mb` under 10% **or** under 5 GB. `GetAnomalies` also appends `control_plane_low_disk` live from `hostdisk` (see *Control-plane disk*). |
+| `healthscan/scanner.go` | Periodic worker-vs-DB reconciliation; emits `health_anomalies` to the admin hub. Includes `orphaned_database` / `orphaned_database_volume` from `db_sync` (`UpdateWorkerDatabaseOrphans`), and `missing_container` for a stack container stored `missing` or stored `running` but absent from the worker's `container_inventory` (`UpdateWorkerInventory`; falls back to heartbeat `container_stats` for older runners); scans every 5 min or ≥5 s after `RequestScan`; `low_disk` (`healthscan/low_disk.go`) from each online worker's latest heartbeat metrics (≤5 min old): free = `disk_total_mb − disk_used_mb` under 10% **or** under 5 GB. `GetAnomalies` also appends `control_plane_low_disk` live from `hostdisk` (see *Control-plane disk*). |
 | `hostdisk/` | Samples the control-plane host's own free space every minute (APL-121): root fs, `DOCKER_COMPOSE_DIR`, MariaDB's data dir. Feeds `control_plane_low_disk`, `/admin/health`'s `control_plane_disk`, and the `control_plane.low_disk` event. |
 | `vmseed/` | Renders a VM's NoCloud seed (APL-930) from `templates/`, verbatim copies of lattice-host's cloud-init templates; `TestTemplatesHavePlaceholders` pins the placeholder set. Keep them identical to lattice-host's. |
 | `unifi/` | UniFi Network client for VM fixed-IP reservations (`Reserve`, `Release`); `New` returns nil when `UNIFI_URL`/`UNIFI_API_KEY` are unset; `tls.go` trusts the controller by `UNIFI_CA_FILE` and/or a `UNIFI_TLS_FINGERPRINT` pin, never by skipping verification. |
@@ -313,6 +313,22 @@ This repo follows the global Go standards. Specifics and deviations:
   actions write `paused`, and both failed with Error 1265, leaving the old status in place. The
   allowed values are `structs.ContainerStatus` (`IsValid`); `handleContainerSync` drops an unknown
   one with a warning instead of storing it. Add a new status there, not in SQL.
+- **`missing` comes from `container_inventory`** (APL-963, `container_inventory.go`). `container_sync`
+  only updates containers that exist, so a container removed outside a deployment kept its last
+  `running`/`healthy` for good (geo-api-1/2, photon-blue/green on 2026-12-22). The runner now sends,
+  each heartbeat, the full list of container names on the host (any state, canonical).
+  `handleContainerInventory` marks a stack container on that worker `missing` (health `none`) once
+  it has been `running`/`restarting`/`paused` and absent from **two consecutive** inventories
+  (`HEARTBEAT_INTERVAL`, 10 s by default, so 10–20 s), then calls `scanner.RequestScan()` so
+  `/anomalies` reports a `missing_container` within seconds. Deploys never count: a container is
+  skipped (its count reset) while it is in the inventory's `busy_containers` (a runner recreate is
+  swapping it), while its stack is in `busy_stacks` (the runner has a deployment of that stack in
+  progress), or while lattice-api has the stack in status `deploying`; if the stacks can't be read
+  the whole inventory is skipped. Recreate temp names (`geo-api-1-ltcf6mxqa`) are canonicalised by the
+  runner. **Recovery:** the next `container_sync` for it (redeploy/recreate, ≤ one heartbeat)
+  overwrites `missing` (stamping `started_at`), and `handleContainerSync` reports the recovery so the
+  scanner rescans and the anomaly clears at once. Runners older than this send no inventory, and
+  nothing changes for them.
 - **`containers.started_at` has three writers** (APL-672): a `container_status` action (`start`,
   `restart`, `recreate`, `unpause`), a `container_sync` transition from non-running to `running`, and
   **deployment completion** (`deploymentCompletionContainerUpdate`: a `deployed` stamps every
@@ -704,7 +720,7 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 | Direction | Message types |
 |-----------|---------------|
 | **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
-| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
+| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
 | **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker) |
 
 ### Servers and the host protocol (APL-921 / APL-923)
