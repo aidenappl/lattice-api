@@ -43,7 +43,9 @@ rows in this database.
   `vm_agent_attempts` (and `vms.failed_at`, `servers.agent_provisioning_enabled`, from
   `db/migrations/033_agent_vm_controls.sql`; see *Agent controls for VMs*), `server_operations` (and
   `vms.destroy_reason`, from `db/migrations/034_server_operations.sql`), `server_images` (from
-  `db/migrations/035_server_images.sql`; see *Servers*), and the log/metric tables.
+  `db/migrations/035_server_images.sql`; see *Servers*), `servers.agent_outdated_since` (from
+  `db/migrations/037_agent_outdated.sql`; see *Agent self-update and image builds*), and the
+  log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -538,7 +540,7 @@ token it cannot verify.
    **Session-only routes.** `RequireSessionAdmin` / `RequireSessionEditor` accept the role only
    when a person signed in (local JWT or SSO session), never an API token (`403`, `error_code
    4031`). Session admin: server enrolment and settings, agent VM provisioning switches, token VM
-   quotas. Session editor: server alert snoozes and maintenance (APL-929; they were
+   quotas, patch and rearm runs, agent updates and image builds (APL-1024). Session editor: server alert snoozes and maintenance (APL-929; they were
    `RequireEditor`, so an editor's token could silence a host).
 
 ### Activity sink (`routers/activity_sink.go`, optional)
@@ -737,8 +739,13 @@ returned once, valid 30 min). On the host, `irm <api>/install/host | iex` with
 `$env:LATTICE_JOIN_TOKEN` set runs `install/host.ps1` (embedded, served at `/install/host`): download
 `lattice-host_windows_amd64.exe` from the release (`/releases/latest/download/…`, **never
 api.github.com**), verify it against the `.sha256` asset, install to `C:\Program Files\Lattice Host\`,
-then `join --api … --token …` → `service install --no-start` → add `NT SERVICE\LatticeHost` to
-On a re-install it stops `LatticeHost` and waits (30 s) for the `lattice-host` process to exit, killing any leftover, before replacing the exe. Hyper-V Administrators / Performance Monitor Users / Event Log Readers (by SID) → restrict
+then `join --api … --token …` → `service install --no-start` (skipped when `LatticeHost` already
+exists: lattice-host refuses to install over it) → `sc.exe failure` (restart after 10 s, 30 s, 60 s,
+reset daily) and `sc.exe failureflag 1`, so re-runs and older installs get the recovery actions the
+agent's self-update relies on → add `NT SERVICE\LatticeHost` to Hyper-V Administrators /
+Performance Monitor Users / Event Log Readers (by SID) → grant it **modify on
+`C:\Program Files\Lattice Host`** (SYSTEM and Administrators full, inheritance kept; `host_update`
+stages and swaps the exe there; skipped on a DC, where the service is SYSTEM) → restrict
 `C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify; on the directory
 only, **never `/T`**: that left the files `join` wrote with an empty DACL and the service exited 1)
 → `icacls "$DataDir\*" /reset /T` so those files inherit → `service start` → wait 5 s and fail
@@ -746,6 +753,8 @@ unless `LatticeHost` is Running. **Domain controllers** (`Win32_ComputerSystem.D
 local groups and AD refuses the virtual account in its builtin groups (error 87), so there the
 service runs as **LocalSystem** (`service install --account LocalSystem`, `sc.exe config` fallback),
 the group step is skipped and the ACL has no LatticeHost ACE; the installer prints a warning.
+On a re-install it stops `LatticeHost` and waits (30 s) for the `lattice-host` process to exit,
+killing any leftover, before replacing the exe.
 `TestInstallHostScriptContract` pins the asset names and step order. `join` calls
 `POST /api/hosts/join {join_token, hostname, os_family, os_version, hypervisor, agent_version}` →
 `{success, message, data: {server_id, host_token}}`; 401 for a bad/used/expired token, 400 for a
@@ -772,18 +781,22 @@ both together, and tell the other side first). Same envelope as the worker proto
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
 | host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017) |
-| host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930) |
+| host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930), `srvop-…` a patch/rearm run (APL-931), `srvjob-<plan uuid>` an agent update or image build (APL-1024) |
 | API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
 | API → host | `vm_create` | `{job_id, lattice_vm_id, name, vcpus, ram_mb, disk_gb, image, vswitch, mac, vlan_id?, storage_path?, seed{user_data, meta_data, network_config?}, keep_on_failure?, start_delay_s?}`; steps clone_image → resize_disk → seed_iso → new_vm → configure → start; success detail `{hv_id, vm_name, mac, vhd_path, dir}` |
 | API → host | `vm_start`, `vm_delete`, `vm_seed_detach` | `{job_id, lattice_vm_id}` |
 | API → host | `vm_stop` | `{job_id, lattice_vm_id, timeout_s?, force?}` |
 | API → host | `vm_resize` | `{job_id, lattice_vm_id, vcpus?, ram_mb?, disk_gb?, timeout_s?}` (disks only grow) |
 | API → host | `vm_console` | `{job_id, lattice_vm_id, lines?}` → succeeded detail `{lines[], truncated}` |
+| API → host | `host_update` | module `agent.update`: `{job_id, version, allow_downgrade?}`; steps downloading → verifying → swapping → restarting; the final `succeeded` (step restarting, detail `{version, from_version, starts}`) comes from the **new** agent after it reconnects; failures `update_rolled_back`, `update_interrupted`, `checksum_mismatch`, `version_mismatch`, `downgrade_refused`, `install_dir_not_writable`, `restart_not_armed`, `not_a_service`, `swap_failed`, `vm_busy` |
+| API → host | `image_build` | module `images.build`: `{job_id, image, runner_ref?}` (`ubuntu-2404`; `latest` or vX.Y.Z); step `build`, detail `{line, minutes, state}` at most every 15 s; succeeded `{image, version, build_dir, runner_ref, minutes}`; failed `image_build_failed` `{message, console}` |
 
 `socket/host_protocol.go` mirrors lattice-host's `protocol/` field for field (note `vcpus` on the
 wire; REST says `vcpu`): change both together, through the lattice-host owner. VM command errors:
 `module_not_writable`, `bad_request`, `vm_not_managed`, `vm_not_found`, `image_not_found`,
-`step_failed`, `vm_busy`. The update/licence/reboot types are still reserved. A host
+`step_failed`, `vm_busy`. Maintenance (`updates_install`, `licence_rearm`, `host_reboot`) is
+described under *Server patching*, `host_update` and `image_build` under *Agent self-update and
+image builds*. A host
 refuses a command for a module not in its `writable_modules` with `host_job_status` failed,
 `error: "module_not_writable"`. Every successful store broadcasts `server_updated {server_id, what}`.
 
@@ -828,13 +841,16 @@ The exception is **`server.image.stale`** (P3, APL-1017): one per image name who
 (`built_at`, from `server_images`) is older than `ImageStaleAfter` (35 days), with `image`,
 `version`, `built_at`, `age_days` and `vms_using` (Lattice VMs, not destroyed, on that image).
 `DueDaily` sends it at most once a day per server and image (`ImageStaleInterval`, kept in memory, so
-an API restart may send one more); images without `built_at` are not judged.
+an API restart may send one more); images without `built_at` are not judged. **`server.agent.outdated`**
+(P3, APL-1024) works the same way, once a day per server: the agent has been behind the latest
+lattice-host release for more than `AgentOutdatedAfter` (7 days, from `servers.agent_outdated_since`),
+with `agent_version`, `latest_version`, `outdated_since` and `outdated_days`.
 
 **Rules** live in `deploy/monitor-rules/server-alerts.json`, one threshold rule (count ≥ 1, 120 s
 window, so a missed tick does not resolve an alert) per event, plus a P1/P2 or P2/P3 pair filtered
 on `data.priority` for `server.licence.expiring`, `server.hardware.whea` and `server.disk.wear`.
 `TestRuleCatalogue` fails if an event has no rule, a rule names an event the evaluator never emits,
-or anything but `server.offline` and `server.image.stale` starts enabled. `deploy/monitor-rules/apply.sh` creates missing
+or anything but `server.offline`, `server.image.stale` and `server.agent.outdated` starts enabled. `deploy/monitor-rules/apply.sh` creates missing
 rules by name (dry run unless `--apply`; never edits or deletes). **Rules are created by a person
 with that script, not by a deploy.** Enable each one once every server reports the data it needs.
 
@@ -925,7 +941,9 @@ Inert until someone plans a VM.
 - **Run** (`POST /admin/servers/{id}/patch {plan_id, confirm_name, ack_unmanaged_vms?}`, same for
   `/rearm`; rolling `POST /admin/servers/patch {rolling_id, confirm_names[], ack_unmanaged_vms?}`):
   re-plans fresh and refuses on any blocker, a missing ack, a wrong server name, a used or expired
-  plan, or **another operation running or queued anywhere** (one at a time across the fleet). Steps
+  plan, or **another patch or rearm running or queued anywhere** (one at a time across the fleet), or
+an agent update or image build on one of its servers. `StartServerOperations` claims the first server
+and queues a rolling run's others in one statement. Steps
   (`OpSteps`): `maintenance_on` (12 h) → `drain_check` (re-plan; a rolling run's later servers are
   checked when their turn comes) → `vm_shutdown` (graceful `vm_stop` of running managed VMs) →
   `updates_install` (the planned ids) or `licence_rearm` → `host_reboot` (`allow_running_vms`
@@ -938,7 +956,7 @@ Inert until someone plans a VM.
   the agent not reconnecting ends `failed_host_unreachable` (**P1**) and the workers not returning
   `failed_vms_not_back` (P1), both leaving maintenance **on** (never turned off silently); a rearm
   whose expiry did not move ends `failed_verification` (P2). An API restart marks running and queued
-  operations `interrupted` (P1, maintenance left on). A rolling run starts the next server only
+  patch and rearm operations `interrupted` (P1, maintenance left on). A rolling run starts the next server only
   after a success; a failure cancels the rest.
 - **Telemetry:** every step emits `server.patch.<step>` (service `lattice-api`; `status` started /
   ok / failed / skipped; `kind` patch or rearm) and the end `server.patch.finished` (`priority` on
@@ -948,7 +966,51 @@ Inert until someone plans a VM.
   pinned by `TestRuleCatalogue`. Plans, starts and the outcome are in audit_log (`patch_plan`, `patch_start`,
   `patch_<status>`, likewise `rearm_*`). Host jobs use ids `srvop-<op>-<step>-<hex>`, routed by
   `ServerOps.OnJobStatus` before the VM service.
-- Reads: `GET /admin/servers/operations?server_id=&status=` and `/operations/{op_id}`.
+- Reads: `GET /admin/servers/operations?server_id=&status=&kind=` and `/operations/{op_id}`.
+
+### Agent self-update and image builds (APL-1024)
+
+`routers/server_tracked_ops.go` (`TrackedOps`) and `routers/agent_release.go` (`ReleaseResolver`).
+Both are one host command that runs on the host; the API records each as a `server_operations` row
+(`kind` `agent_update` / `image_build`, status `running` → `succeeded` / `failed`) whose `steps` log
+comes from the host's `host_job_status` reports. **Session admin only** (`RequireSessionAdmin`,
+pinned by `TestVMRoutesAreScopeGated`): an API token gets 403 / 4031.
+
+- **`POST /admin/servers/{id}/agent/update {version?, allow_downgrade?}`** sends `host_update`.
+  `version` defaults to the latest release; it must be `vX.Y.Z` (400). An older version than the
+  host's `agent_version` is refused with 400 (`data.reason` `downgrade_refused`) unless
+  `allow_downgrade`; the same version is a host-side no-op success.
+- **`POST /admin/servers/{id}/images/build {image, runner_ref?}`** sends `image_build`. `image` must be
+  in `BuildableImages` (`ubuntu-2404`); `runner_ref` is `latest` (default) or `vX.Y.Z` (400 otherwise).
+- **409** with `data.reason`: `module_not_writable` (the module is not in the host's
+  `writable_modules`), `disconnected`, or `busy` (another operation running or queued on that
+  server; `InsertTrackedOperation` checks it atomically). These take no server down, so they do not
+  block patching other servers, and a patch waits for them on its own server.
+- **Reports:** the job id is `srvjob-<plan uuid>` (stored as `job_id`), routed by
+  `TrackedOps.OnJobStatus` after the patch runs and before the VM service; a report from another
+  server or for a finished operation is ignored. Each new step is appended once; a build's progress
+  (every 15 s) only replaces `report.progress`. The terminal report sets `report` (the host's detail
+  plus `status`, and `error`) and `error` (`<code>: <message>`). An update succeeds when the **new**
+  agent reports after reconnecting, so an API restart does not interrupt either kind.
+- **Timeouts** (`TrackedOps.Sweep`, every minute): an update still running after 30 min or a build
+  after 75 min fails with `timed_out`.
+- **Events** (service `lattice-api`): `server.agent.update.{started,succeeded,failed}` and
+  `server.image.build.{started,succeeded,failed}` (operation, server, plan fields, small result
+  fields as `result_*`; failures carry `error`, `message`, `priority` P2). The two `failed` events
+  have enabled P2 rules, pinned by `TestRuleCatalogue`. Audit: `agent_update_start`,
+  `agent_update_<status>`, `image_build_start`, `image_build_<status>`.
+- **Outdated agents:** `ReleaseResolver` sends a HEAD to
+  `https://github.com/aidenappl/lattice-host/releases/latest` without following the redirect and
+  reads the tag from `Location` (never the GitHub API); a tag is cached 1 h, a failure 5 min. The
+  server list and detail add `agent_latest_version` (null until resolved; `Peek` never waits, it
+  refreshes in the background) and `agent_outdated` (the agent's `vX.Y.Z` is older; a `dev` build
+  or unknown version is never outdated). The alert loop keeps `servers.agent_outdated_since`
+  (`NextOutdatedSince`: set when first behind, cleared when current, untouched while the release is
+  unresolved) and emits `server.agent.outdated` (P3) after 7 days, once a day.
+- **Host side:** the virtual account needs modify on the install dir and the service needs
+  restart-on-failure recovery actions; `install/host.ps1` sets both (see *Enrolment*). Older
+  installs refuse `host_update` with `install_dir_not_writable` / `restart_not_armed` until the
+  installer is re-run.
 
 ### Agent controls for VMs (APL-929)
 
@@ -1733,7 +1795,7 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected` and `image_names`) |
+| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected`, `image_names`, `agent_latest_version` and `agent_outdated`) |
 | POST | `/servers/join-tokens` | `HandleCreateHostJoinToken` `[S]` → `{token, expires_at}` once |
 | GET | `/servers/{id}` | `ServerHandler.HandleGetServer` → `{server, connected, live, capacity, images}` (`images`: the golden images from the last `host_capacity`, by name, newest build first; `server.image_names`) |
 | PATCH | `/servers/{id}` | `ServerHandler.HandleUpdateServer` `[S]` (`name`, `cpu_overcommit_ratio` 1–16, `ram_reserve_mb`, `vm_storage_path`, `vm_vswitch`; `""` clears the last two) |
@@ -1750,7 +1812,9 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin |
 | POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?}`; 409 `data.refusals` |
 | POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?}` — session admin |
-| GET | `/servers/operations`, `/servers/operations/{op_id}` | `HandleListServerOperations` / `HandleGetServerOperation` |
+| GET | `/servers/operations`, `/servers/operations/{op_id}` | `HandleListServerOperations` (`?server_id`, `?status=a,b`, `?kind=a,b`) / `HandleGetServerOperation` |
+| POST | `/servers/{id}/agent/update` | `TrackedOps.HandleAgentUpdate` — session admin `{version?, allow_downgrade?}` → the `agent_update` operation; 409 `data.reason` |
+| POST | `/servers/{id}/images/build` | `TrackedOps.HandleImageBuild` — session admin `{image, runner_ref?}` → the `image_build` operation; 409 `data.reason` |
 | PUT | `/servers/{id}/agent-provisioning` | `HandleSetServerAgentProvisioning` — session admin `{enabled}` |
 | GET / PUT | `/settings/vm-agent-provisioning` | `HandleGetAgentProvisioning` `[A]` / `HandleSetAgentProvisioning` session admin `{enabled, host_share?}` |
 | GET / PUT | `/api-tokens/{id}/vm-quota` | `HandleGetVMQuota` `[A]` → quota + `used` / `HandleSetVMQuota` session admin |
