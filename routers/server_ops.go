@@ -67,10 +67,6 @@ func OpSteps(kind string) []string {
 		STEP_HOST_RETURN, STEP_VM_START, STEP_VERIFY, STEP_MAINTENANCE_OFF}
 }
 
-// ErrCodeServerPlanExpired is error_code of a run refused because its plan
-// expired or was already used (data.code "plan_expired"). VM plans use 4108.
-const ErrCodeServerPlanExpired = 4113
-
 // PlanExpired is the 409 for running a plan that expired or was already
 // used (data {code: "plan_expired", reason: "expired" | "used", plan_id,
 // operation_id, server_id, status, expires_at}), or nil while it can run.
