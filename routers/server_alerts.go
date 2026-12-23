@@ -115,6 +115,9 @@ type ServerAlertLoop struct {
 
 	lastRollup5m, lastRollup1h time.Time
 	started                    time.Time
+	// imageStaleSent: when server.image.stale was last sent per
+	// server/image (in memory: a restart may send one more).
+	imageStaleSent map[string]time.Time
 }
 
 // OfflineStartupGrace holds server.offline back after the API starts: hosts
@@ -203,8 +206,16 @@ func (l *ServerAlertLoop) tick(ctx context.Context, now time.Time) {
 		logger.WarnCtx(ctx, "server-alerts", "failed to read worker updates", logger.F{"error": err})
 	}
 	all = DropStartupOffline(FilterSnoozed(all, snoozed), l.started, now)
+	if l.imageStaleSent == nil {
+		l.imageStaleSent = map[string]time.Time{}
+	}
+	all, dailyKeys := DueDaily(all, l.imageStaleSent, now)
 	if err := l.Sink.Send(ctx, monitor.JobID(ctx), all); err != nil {
 		logger.WarnCtx(ctx, "server-alerts", "failed to emit server conditions", logger.F{"conditions": len(all), "error": err})
+	} else {
+		for _, k := range dailyKeys {
+			l.imageStaleSent[k] = now
+		}
 	}
 }
 
@@ -275,6 +286,12 @@ func (h *ServerHandler) GatherConditionInput(s structs.Server, now time.Time) (C
 		return in, err
 	}
 	if in.VMs, err = query.ListServerVMs(db.DB, s.ID); err != nil {
+		return in, err
+	}
+	if in.Images, err = query.ListServerImages(db.DB, s.ID); err != nil {
+		return in, err
+	}
+	if in.ImagesInUse, err = query.ImagesInUse(db.DB, s.ID); err != nil {
 		return in, err
 	}
 	if in.Capacity, err = capacitySummary(&s); err != nil {

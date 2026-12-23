@@ -270,6 +270,37 @@ func (s *VMService) placeable(srv *structs.Server) string {
 	return ""
 }
 
+// availableImages are the distinct image names a capacity report lists.
+func availableImages(c *socket.HostCapacity) []string {
+	var out []string
+	if c == nil {
+		return out
+	}
+	seen := map[string]bool{}
+	for _, im := range c.Images {
+		if im.Name != "" && !seen[im.Name] {
+			seen[im.Name] = true
+			out = append(out, im.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ImageNotFound is the 4112 refusal: serverID nil for "auto" placement,
+// available the images the server (or every eligible server) has.
+func ImageNotFound(serverID *int, image string, available []string) *VMError {
+	if available == nil {
+		available = []string{}
+	}
+	msg := "the server has no image named " + image
+	if serverID == nil {
+		msg = "no eligible server has an image named " + image
+	}
+	return AgentDenied(400, ErrCodeImageNotFound, "image_not_found", msg,
+		map[string]any{"server_id": serverID, "image": image, "available_images": available})
+}
+
 func imageKnown(c *socket.HostCapacity, image string) bool {
 	if c == nil || len(c.Images) == 0 {
 		return true // the host decides (image_not_found)
@@ -420,6 +451,8 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 	}
 	var cands []cand
 	var chosen *cand
+	imageMisses := map[string]bool{} // union of images on servers skipped for lacking it
+	missed := 0
 	for _, srv := range servers {
 		srv := srv
 		if !auto && srv.ID == explicit {
@@ -448,8 +481,14 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 			return nil, err
 		}
 		if !imageKnown(capRep, req.Image) {
+			avail := availableImages(capRep)
 			if srv.ID == explicit {
-				return nil, vmErr(400, "the server has no image named "+req.Image)
+				id := srv.ID
+				return nil, ImageNotFound(&id, req.Image, avail)
+			}
+			missed++
+			for _, n := range avail {
+				imageMisses[n] = true
 			}
 			continue
 		}
@@ -464,6 +503,14 @@ func (s *VMService) Plan(ctx context.Context, actor VMActor, req VMPlanRequest) 
 	}
 	if auto {
 		if len(cands) == 0 {
+			if missed > 0 {
+				union := make([]string, 0, len(imageMisses))
+				for n := range imageMisses {
+					union = append(union, n)
+				}
+				sort.Strings(union)
+				return nil, ImageNotFound(nil, req.Image, union)
+			}
 			return nil, vmErr(409, "no connected server has hyperv writable, a vm_vswitch and the image")
 		}
 		sort.SliceStable(cands, func(i, j int) bool { return betterFit(cands[i].fit, cands[j].fit) })

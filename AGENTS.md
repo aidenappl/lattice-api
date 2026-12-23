@@ -41,7 +41,9 @@ rows in this database.
   `db/migrations/031_server_metrics.sql`; see *Servers* below), `vms` and `vm_plans` (from
   `db/migrations/032_vms.sql`; see *VM provisioning* below), `api_token_vm_quotas` and
   `vm_agent_attempts` (and `vms.failed_at`, `servers.agent_provisioning_enabled`, from
-  `db/migrations/033_agent_vm_controls.sql`; see *Agent controls for VMs*), and the log/metric tables.
+  `db/migrations/033_agent_vm_controls.sql`; see *Agent controls for VMs*), `server_operations` (and
+  `vms.destroy_reason`, from `db/migrations/034_server_operations.sql`), `server_images` (from
+  `db/migrations/035_server_images.sql`; see *Servers*), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -769,7 +771,7 @@ both together, and tell the other side first). Same envelope as the worker proto
 | host → API | `host_inventory` | stored whole in `server_inventory.data` |
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
-| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`) |
+| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017) |
 | host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930) |
 | API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
 | API → host | `vm_create` | `{job_id, lattice_vm_id, name, vcpus, ram_mb, disk_gb, image, vswitch, mac, vlan_id?, storage_path?, seed{user_data, meta_data, network_config?}, keep_on_failure?, start_delay_s?}`; steps clone_image → resize_disk → seed_iso → new_vm → configure → start; success detail `{hv_id, vm_name, mac, vhd_path, dir}` |
@@ -822,12 +824,17 @@ Monitor as **service `lattice-host`** (zone appleby) through `MonitorSink`, a di
 it cannot file them. Each event's data carries `priority`, `message`, `server_id`/`server_name`/
 `hostname` (or `worker_id`/`worker_name`) and the evidence. One event per condition per minute while
 it holds; a failed post is not retried, because the next tick re-emits everything still holding.
+The exception is **`server.image.stale`** (P3, APL-1017): one per image name whose newest build
+(`built_at`, from `server_images`) is older than `ImageStaleAfter` (35 days), with `image`,
+`version`, `built_at`, `age_days` and `vms_using` (Lattice VMs, not destroyed, on that image).
+`DueDaily` sends it at most once a day per server and image (`ImageStaleInterval`, kept in memory, so
+an API restart may send one more); images without `built_at` are not judged.
 
 **Rules** live in `deploy/monitor-rules/server-alerts.json`, one threshold rule (count ≥ 1, 120 s
 window, so a missed tick does not resolve an alert) per event, plus a P1/P2 or P2/P3 pair filtered
 on `data.priority` for `server.licence.expiring`, `server.hardware.whea` and `server.disk.wear`.
 `TestRuleCatalogue` fails if an event has no rule, a rule names an event the evaluator never emits,
-or anything but `server.offline` starts enabled. `deploy/monitor-rules/apply.sh` creates missing
+or anything but `server.offline` and `server.image.stale` starts enabled. `deploy/monitor-rules/apply.sh` creates missing
 rules by name (dry run unless `--apply`; never edits or deletes). **Rules are created by a person
 with that script, not by a deploy.** Enable each one once every server reports the data it needs.
 
@@ -999,6 +1006,7 @@ host safety.
 | 409 | 4109 | `host_limit` | `reason` (`cpu_overcommit` \| `agent_host_share`), `share`, `remaining` |
 | 400 | 4110 | `ref_required` | — |
 | 403 | 4111 | `image_not_allowed` | `allowed_images` |
+| 400 | 4112 | `image_not_found` | `server_id` (null for `"auto"`), `image`, `available_images` (people too) |
 
 | Env var | Default | |
 |---|---|---|
@@ -1725,9 +1733,9 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected`) |
+| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected` and `image_names`) |
 | POST | `/servers/join-tokens` | `HandleCreateHostJoinToken` `[S]` → `{token, expires_at}` once |
-| GET | `/servers/{id}` | `ServerHandler.HandleGetServer` → `{server, connected, live, capacity}` |
+| GET | `/servers/{id}` | `ServerHandler.HandleGetServer` → `{server, connected, live, capacity, images}` (`images`: the golden images from the last `host_capacity`, by name, newest build first; `server.image_names`) |
 | PATCH | `/servers/{id}` | `ServerHandler.HandleUpdateServer` `[S]` (`name`, `cpu_overcommit_ratio` 1–16, `ram_reserve_mb`, `vm_storage_path`, `vm_vswitch`; `""` clears the last two) |
 | DELETE | `/servers/{id}` | `ServerHandler.HandleDeleteServer` `[S]` (soft delete, revokes host tokens, drops the socket) |
 | GET | `/servers/{id}/inventory` · `/health` · `/updates` · `/capacity` · `/vms` | stored reports (`/updates` → `{pending, history, status}`, `/capacity` → `{report, summary}`) |
