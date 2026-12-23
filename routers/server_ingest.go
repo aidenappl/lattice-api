@@ -249,8 +249,9 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 		}
 		// VM jobs (APL-930) drive their VM's status; every job status is
 		// also logged.
-		// Patch/rearm jobs (APL-931) go to their run.
-		opJob := h.Ops != nil && h.Ops.OnJobStatus(j)
+		// Patch/rearm jobs (APL-931) go to their run; agent updates and
+		// image builds (APL-1024) to their operation.
+		opJob := (h.Ops != nil && h.Ops.OnJobStatus(j)) || (h.Tracked != nil && h.Tracked.OnJobStatus(ctx, serverID, j))
 		if !opJob && h.VMs != nil {
 			h.VMs.OnJobStatus(ctx, serverID, j)
 		}

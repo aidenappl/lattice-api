@@ -29,8 +29,9 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 			}
 		}
 		// APL-931: patching, rebooting and rearming a host is session admin only.
+		// APL-1024: so is replacing its agent or building an image on it.
 		for _, h := range []string{"HandlePlanRollingPatch", "HandleRunRollingPatch", "HandlePlanPatch", "HandleRunPatch",
-			"HandlePlanRearm", "HandleRunRearm"} {
+			"HandlePlanRearm", "HandleRunRearm", "HandleAgentUpdate", "HandleImageBuild"} {
 			if strings.Contains(line, "."+h+")") {
 				patch++
 				if !strings.Contains(line, "middleware.RequireSessionAdmin(") {
@@ -39,8 +40,8 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 			}
 		}
 	}
-	if patch != 6 {
-		t.Errorf("found %d patch/rearm routes, want 6", patch)
+	if patch != 8 {
+		t.Errorf("found %d patch/rearm/agent-update/image-build routes, want 8", patch)
 	}
 	if n < 9 {
 		t.Errorf("found %d /vms routes, want at least 9", n)

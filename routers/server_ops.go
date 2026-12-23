@@ -22,8 +22,10 @@ import (
 // Server patch / licence rearm runs (APL-931). A run is a fixed step
 // sequence (OpSteps); each step is logged in server_operations.steps, emitted
 // as a server.patch.<step> Monitor event and the outcome goes to audit_log.
-// Only one operation runs at a time across all servers, so a rolling run
-// never takes two servers down together.
+// Only one patch or rearm runs at a time across all servers, so a rolling
+// run never takes two servers down together. Agent updates and image builds
+// (server_tracked_ops.go) share the table and exclude any other operation
+// on their own server only.
 
 // Operation statuses.
 const (
@@ -392,29 +394,28 @@ func (s *ServerOps) record(ctx context.Context, r *opRun, step, status string, d
 // Start claims a fresh plan and runs it (and, for a rolling run, queues the
 // rest). Callers have re-planned and checked RunRefusal.
 func (s *ServerOps) Start(ctx context.Context, ops []query.ServerOperation, ack bool) error {
-	now := s.now()
-	ok, err := query.ClaimServerOperation(db.DB, ops[0].ID, ack, now)
+	ids := make([]int, 0, len(ops))
+	servers := make([]int, 0, len(ops))
+	for _, o := range ops {
+		ids = append(ids, o.ID)
+		servers = append(servers, o.ServerID)
+	}
+	// One statement claims the first server and queues the rest, so a
+	// rolling run's own first server does not block its queue.
+	tx, err := db.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	ok, err := query.StartServerOperations(tx, ids, servers, ack, s.now())
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return &VMError{Status: 409, Message: "another server operation is running or queued, or the plan expired"}
 	}
-	if len(ops) > 1 {
-		ids := make([]int, 0, len(ops)-1)
-		for _, o := range ops[1:] {
-			ids = append(ids, o.ID)
-		}
-		queued, err := query.QueueServerOperations(db.DB, ids, ack, now)
-		if err != nil || !queued {
-			msg := "could not queue the rolling run's other servers"
-			fail := OPS_CANCELLED
-			_ = query.UpdateServerOperation(db.DB, ops[0].ID, query.OpUpdate{Status: &fail, Error: &msg, FinishedAt: &now}) // best effort; the run never started
-			if err != nil {
-				return err
-			}
-			return &VMError{Status: 409, Message: msg}
-		}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.spawn(ops[0].ID)
 	return nil
@@ -765,7 +766,7 @@ func (s *ServerOps) finish(ctx context.Context, r *opRun, failedStep string, cau
 	if err != nil {
 		return
 	}
-	if ok, err := query.PromoteQueuedOperation(db.DB, next.ID, s.now()); err == nil && ok {
+	if ok, err := query.PromoteQueuedOperation(db.DB, next.ID, next.ServerID, s.now()); err == nil && ok {
 		s.spawn(next.ID)
 	}
 }

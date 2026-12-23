@@ -27,8 +27,11 @@ type Server struct {
 	VMVSwitch                *string         `json:"vm_vswitch"`
 	MaintenanceUntil         *time.Time      `json:"maintenance_until"`
 	AgentProvisioningEnabled bool            `json:"agent_provisioning_enabled"`
-	UpdatedAt                time.Time       `json:"updated_at"`
-	CreatedAt                time.Time       `json:"created_at"`
+	// AgentOutdatedSince: first seen behind the latest lattice-host release
+	// (APL-1024); nil while current or unknown.
+	AgentOutdatedSince *time.Time `json:"agent_outdated_since"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	CreatedAt          time.Time  `json:"created_at"`
 }
 
 // Server status values.

@@ -71,8 +71,20 @@ func GetServerOperationByPlan(engine db.Queryable, planID string) (*ServerOperat
 // ListServerOperations lists operations, newest first; serverID 0 = all,
 // statuses empty = all.
 func ListServerOperations(engine db.Queryable, serverID int, statuses []string, limit int) ([]ServerOperation, error) {
+	return ListServerOperationsFiltered(engine, serverID, statuses, nil, limit)
+}
+
+// ListServerOperationsFiltered is ListServerOperations limited to some kinds
+// (none = every kind).
+func ListServerOperationsFiltered(engine db.Queryable, serverID int, statuses, kinds []string, limit int) ([]ServerOperation, error) {
 	where := []string{"1=1"}
 	var args []any
+	if len(kinds) > 0 {
+		where = append(where, "kind IN "+idList(len(kinds)))
+		for _, k := range kinds {
+			args = append(args, k)
+		}
+	}
 	if serverID > 0 {
 		where = append(where, "server_id = ?")
 		args = append(args, serverID)
@@ -115,55 +127,133 @@ func InsertServerOperation(engine db.Queryable, o ServerOperation) (int, error) 
 	return int(id), err
 }
 
-// ClaimServerOperation moves a planned operation to running, only if no
-// other operation is running or queued anywhere (two servers are never down
-// together) and the plan has not expired. It reports whether it claimed it.
-func ClaimServerOperation(engine db.Queryable, id int, ack bool, now time.Time) (bool, error) {
-	res, err := engine.Exec(`UPDATE server_operations o
-		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')) r
-		SET o.status = 'running', o.started_at = ?, o.ack_unmanaged_vms = ?
-		WHERE o.id = ? AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, now, ack, id, now)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
-}
+// Operation kinds that take a server down (patch, rearm): one at a time
+// across the fleet. Agent updates and image builds (APL-1024) only exclude
+// other operations on the same server.
+const fleetKinds = "'patch','rearm'"
 
-// PromoteQueuedOperation starts the next server of a rolling run, only
-// while nothing is running.
-func PromoteQueuedOperation(engine db.Queryable, id int, now time.Time) (bool, error) {
-	res, err := engine.Exec(`UPDATE server_operations o
-		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status = 'running') r
-		SET o.status = 'running', o.started_at = ?
-		WHERE o.id = ? AND o.status = 'queued' AND r.n = 0`, now, id)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
-}
+func idList(n int) string { return "(?" + strings.Repeat(",?", n-1) + ")" }
 
-// QueueServerOperations marks planned operations queued (a rolling run's
-// later servers), refusing when any operation is running or queued.
-func QueueServerOperations(engine db.Queryable, ids []int, ack bool, now time.Time) (bool, error) {
-	if len(ids) == 0 {
-		return true, nil
+// StartServerOperations starts a plan: the first operation runs, the rest (a
+// rolling run's later servers) are queued. It refuses unless every one is
+// still planned and unexpired and no patch or rearm is running or queued
+// anywhere, nor any operation on one of these servers. Run it in a
+// transaction: a partial update must roll back.
+func StartServerOperations(engine db.Queryable, ids, serverIDs []int, ack bool, now time.Time) (bool, error) {
+	if len(ids) == 0 || len(serverIDs) == 0 {
+		return false, nil
 	}
-	args := []any{ack}
+	args := []any{}
+	for _, id := range serverIDs {
+		args = append(args, id)
+	}
+	args = append(args, ids[0], ids[0], now, ack)
 	for _, id := range ids {
 		args = append(args, id)
 	}
 	args = append(args, now)
 	res, err := engine.Exec(`UPDATE server_operations o
-		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')) r
-		SET o.status = 'queued', o.ack_unmanaged_vms = ?
-		WHERE o.id IN (?`+strings.Repeat(",?", len(ids)-1)+`) AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, args...)
+		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')
+			AND (kind IN (`+fleetKinds+`) OR server_id IN `+idList(len(serverIDs))+`)) r
+		SET o.status = IF(o.id = ?, 'running', 'queued'), o.started_at = IF(o.id = ?, ?, o.started_at),
+			o.ack_unmanaged_vms = ?
+		WHERE o.id IN `+idList(len(ids))+` AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, args...)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return int(n) == len(ids), err
+}
+
+// PromoteQueuedOperation starts the next server of a rolling run, only
+// while no patch or rearm runs anywhere and nothing runs on that server.
+func PromoteQueuedOperation(engine db.Queryable, id, serverID int, now time.Time) (bool, error) {
+	res, err := engine.Exec(`UPDATE server_operations o
+		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status = 'running'
+			AND (kind IN (`+fleetKinds+`) OR server_id = ?)) r
+		SET o.status = 'running', o.started_at = ?
+		WHERE o.id = ? AND o.status = 'queued' AND r.n = 0`, serverID, now, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// InsertTrackedOperation records an agent update or image build (with its
+// host job id) as running, only when no other operation is running or
+// queued on that server. ok is false when one is.
+func InsertTrackedOperation(engine db.Queryable, o ServerOperation, now time.Time) (int, bool, error) {
+	res, err := engine.Exec(`INSERT INTO server_operations (plan_id, kind, server_id, status, plan, job_id,
+		created_by_user_id, expires_at, started_at)
+		SELECT ?, ?, ?, 'running', ?, ?, ?, ?, ? FROM DUAL
+		WHERE NOT EXISTS (SELECT 1 FROM server_operations WHERE server_id = ? AND status IN ('running','queued'))`,
+		o.PlanID, o.Kind, o.ServerID, string(o.Plan), o.JobID, o.CreatedByUserID, now, now, o.ServerID)
+	if err != nil {
+		return 0, false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return 0, false, err
+	}
+	id, err := res.LastInsertId()
+	return int(id), true, err
+}
+
+// GetServerOperationByJobID is the operation whose host job this is.
+func GetServerOperationByJobID(engine db.Queryable, jobID string) (*ServerOperation, error) {
+	return getOp(engine, "job_id = ? ORDER BY id DESC LIMIT 1", jobID)
+}
+
+// FinishTrackedOperation ends a running agent update or image build, only
+// if it is still running (a late host report and the timeout sweep race).
+// It reports whether it finished it.
+func FinishTrackedOperation(engine db.Queryable, id int, status string, errMsg *string, report json.RawMessage, now time.Time) (bool, error) {
+	var e any
+	if errMsg != nil {
+		e = truncate(*errMsg, 1024)
+	}
+	res, err := engine.Exec(`UPDATE server_operations SET status = ?, error = ?, report = ?, finished_at = ?
+		WHERE id = ? AND status = 'running'`, status, e, jsonArg(report), now, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ListRunningOperationsOfKinds lists running operations of these kinds that
+// started before the cutoff (tracked jobs the host never finished).
+func ListRunningOperationsOfKinds(engine db.Queryable, kinds []string, startedBefore time.Time) ([]ServerOperation, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	args := []any{}
+	for _, k := range kinds {
+		args = append(args, k)
+	}
+	args = append(args, startedBefore)
+	rows, err := engine.Query("SELECT "+opColumns+" FROM server_operations WHERE status = 'running' AND kind IN "+
+		idList(len(kinds))+" AND started_at < ? ORDER BY id", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ServerOperation{}
+	for rows.Next() {
+		o, err := scanOp(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *o)
+	}
+	return out, rows.Err()
+}
+
+// SetServerAgentOutdatedSince records (or with nil clears) when the server's
+// agent was first seen behind the latest lattice-host release.
+func SetServerAgentOutdatedSince(engine db.Queryable, serverID int, since *time.Time) error {
+	_, err := engine.Exec("UPDATE servers SET agent_outdated_since = ? WHERE id = ?", since, serverID)
+	return err
 }
 
 // OpUpdate sets the non-nil fields.
@@ -263,12 +353,19 @@ func names(engine db.Queryable, q string, args ...any) ([]string, error) {
 
 // InterruptRunningOperations marks operations a restarted API was running
 // as interrupted (maintenance is left on). Returns them.
+// Only patch and rearm runs are driven by the API; agent updates and image
+// builds run on the host and still report after an API restart.
 func InterruptRunningOperations(engine db.Queryable, now time.Time) ([]ServerOperation, error) {
-	ops, err := ListServerOperations(engine, 0, []string{"running", "queued"}, 200)
+	all, err := ListServerOperations(engine, 0, []string{"running", "queued"}, 200)
 	if err != nil {
 		return nil, err
 	}
-	for _, o := range ops {
+	var ops []ServerOperation
+	for _, o := range all {
+		if o.Kind != "patch" && o.Kind != "rearm" {
+			continue
+		}
+		ops = append(ops, o)
 		if _, err := engine.Exec(`UPDATE server_operations SET status = 'interrupted', finished_at = ?,
 			error = 'lattice-api restarted during the operation; maintenance is left on' WHERE id = ?`, now, o.ID); err != nil {
 			return nil, err

@@ -190,6 +190,9 @@ func main() {
 	admin.HandleFunc("/servers/{id:[0-9]+}/patch", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandleRunPatch)).Methods(http.MethodPost)
 	admin.HandleFunc("/servers/{id:[0-9]+}/rearm/plan", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandlePlanRearm)).Methods(http.MethodPost)
 	admin.HandleFunc("/servers/{id:[0-9]+}/rearm", middleware.RequireSessionAdmin(app.serverHandler.Ops.HandleRunRearm)).Methods(http.MethodPost)
+	// APL-1024: agent self-update and golden-image builds, session admin only.
+	admin.HandleFunc("/servers/{id:[0-9]+}/agent/update", middleware.RequireSessionAdmin(app.serverHandler.Tracked.HandleAgentUpdate)).Methods(http.MethodPost)
+	admin.HandleFunc("/servers/{id:[0-9]+}/images/build", middleware.RequireSessionAdmin(app.serverHandler.Tracked.HandleImageBuild)).Methods(http.MethodPost)
 	// APL-929: agent VM controls. Writes are session-admin only: no API
 	// token (so no agent) can widen its own allowance.
 	admin.HandleFunc("/settings/vm-agent-provisioning", middleware.RequireAdmin(routers.HandleGetAgentProvisioning)).Methods(http.MethodGet)
