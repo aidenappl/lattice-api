@@ -115,8 +115,8 @@ type ServerAlertLoop struct {
 
 	lastRollup5m, lastRollup1h time.Time
 	started                    time.Time
-	// imageStaleSent: when server.image.stale was last sent per
-	// server/image (in memory: a restart may send one more).
+	// imageStaleSent: when server.image.stale or server.agent.outdated was
+	// last sent per server/image (in memory: a restart may send one more).
 	imageStaleSent map[string]time.Time
 }
 
@@ -183,8 +183,22 @@ func (l *ServerAlertLoop) tick(ctx context.Context, now time.Time) {
 		}
 	}
 
+	// The latest lattice-host release (cached for an hour): "" while it
+	// cannot be resolved, which leaves agent_outdated_since as it is.
+	latest, err := l.Handler.Releases.Latest(ctx)
+	if err != nil && l.Handler.Releases != nil {
+		logger.WarnCtx(ctx, "server-alerts", "could not resolve the latest lattice-host release", logger.F{"error": err})
+	}
+
 	var all []Condition
 	for _, s := range servers {
+		if since, changed := NextOutdatedSince(s.AgentVersion, latest, s.AgentOutdatedSince, now); changed {
+			if err := query.SetServerAgentOutdatedSince(db.DB, s.ID, since); err != nil {
+				logger.WarnCtx(ctx, "server-alerts", "failed to record agent_outdated_since", logger.F{"server_id": s.ID, "error": err})
+			} else {
+				s.AgentOutdatedSince = since
+			}
+		}
 		// last_seen_at is otherwise written only on connect and disconnect;
 		// keep it current so it means "seen", and so server.offline after an
 		// unclean API exit counts from the last minute, not the last connect.
@@ -198,6 +212,7 @@ func (l *ServerAlertLoop) tick(ctx context.Context, now time.Time) {
 			logger.WarnCtx(ctx, "server-alerts", "failed to gather server state", logger.F{"server_id": s.ID, "error": err})
 			continue
 		}
+		in.AgentLatest = latest
 		all = append(all, EvaluateServer(in)...)
 	}
 	if summaries, err := query.ListWorkerUpdateSummaries(db.DB); err == nil {

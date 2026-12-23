@@ -103,4 +103,26 @@ func TestInstallHostScriptContract(t *testing.T) {
 		}
 		last = i
 	}
+
+	// APL-1024: host_update needs restart-on-failure recovery (also on a re-run,
+	// where service install is skipped) and, for the virtual account, modify
+	// on the install dir, granted once the account exists (after service
+	// install) and never on a DC (LocalSystem).
+	for _, want := range []string{
+		"sc.exe failure LatticeHost reset= 86400 actions= restart/10000/restart/30000/restart/60000",
+		"sc.exe failureflag LatticeHost 1",
+		"\"${ServiceAccount}:(OI)(CI)M\" /Q",
+		"elseif (-not $ServiceExists) {",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install/host.ps1 is missing %q", want)
+		}
+	}
+	grant := strings.Index(script, "icacls.exe $InstallDir")
+	if grant < 0 || grant < strings.Index(script, "service install --no-start") || grant > strings.Index(script, "service start") {
+		t.Error("install/host.ps1 must grant the install dir after service install and before service start")
+	}
+	if !strings.Contains(script[max(grant-200, 0):max(grant, 0)], "if (-not $IsDomainController) {") {
+		t.Error("install/host.ps1 must not grant the virtual account on a domain controller")
+	}
 }
