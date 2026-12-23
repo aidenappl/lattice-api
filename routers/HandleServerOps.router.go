@@ -169,12 +169,8 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 			responder.SendError(w, http.StatusBadRequest, "the plan is not a "+kind+" plan")
 			return
 		}
-		if o.Status != OPS_PLANNED {
-			responder.SendError(w, http.StatusConflict, "the plan was already used ("+o.Status+")")
-			return
-		}
-		if now.After(o.ExpiresAt) {
-			responder.SendError(w, http.StatusConflict, "the plan expired: plan again")
+		if ve := PlanExpired(o, now); ve != nil {
+			sendVMError(w, ve, "")
 			return
 		}
 		srv, err := query.GetServerByID(db.DB, o.ServerID)
@@ -214,7 +210,7 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 	if err := s.Start(r.Context(), ops, ack, move); err != nil {
 		var ve *VMError
 		if errors.As(err, &ve) {
-			responder.SendError(w, ve.Status, ve.Message)
+			sendVMError(w, ve, "")
 			return
 		}
 		responder.QueryError(w, err, "failed to start the run")

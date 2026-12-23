@@ -67,6 +67,28 @@ func OpSteps(kind string) []string {
 		STEP_HOST_RETURN, STEP_VM_START, STEP_VERIFY, STEP_MAINTENANCE_OFF}
 }
 
+// ErrCodeServerPlanExpired is error_code of a run refused because its plan
+// expired or was already used (data.code "plan_expired"). VM plans use 4108.
+const ErrCodeServerPlanExpired = 4113
+
+// PlanExpired is the 409 for running a plan that expired or was already
+// used (data {code: "plan_expired", reason: "expired" | "used", plan_id,
+// operation_id, server_id, status, expires_at}), or nil while it can run.
+func PlanExpired(o query.ServerOperation, now time.Time) *VMError {
+	reason, msg := "", ""
+	switch {
+	case o.Status != OPS_PLANNED:
+		reason, msg = "used", "the plan was already used ("+o.Status+"): plan again"
+	case now.After(o.ExpiresAt):
+		reason, msg = "expired", "the plan expired: plan again"
+	default:
+		return nil
+	}
+	return &VMError{Status: 409, Code: ErrCodeServerPlanExpired, Message: msg, Data: map[string]any{
+		"code": "plan_expired", "reason": reason, "plan_id": o.PlanID, "operation_id": o.ID,
+		"server_id": o.ServerID, "status": o.Status, "expires_at": o.ExpiresAt}}
+}
+
 // RunSteps is a run's step sequence: OpSteps, after move_stacks when the
 // run moves stateless stacks.
 func RunSteps(kind string, moveStateless bool) []string {
@@ -494,7 +516,14 @@ func (s *ServerOps) Start(ctx context.Context, ops []query.ServerOperation, ack,
 		return err
 	}
 	if !ok {
-		return &VMError{Status: 409, Message: "another server operation is running or queued, or the plan expired"}
+		// Lost a race: the plan was used or expired meanwhile, or another
+		// operation is running or queued.
+		if cur, err := query.GetServerOperation(db.DB, ops[0].ID); err == nil {
+			if ve := PlanExpired(*cur, now); ve != nil {
+				return ve
+			}
+		}
+		return &VMError{Status: 409, Message: "another server operation is running or queued"}
 	}
 	if len(ops) > 1 {
 		ids := make([]int, 0, len(ops)-1)
