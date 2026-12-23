@@ -59,6 +59,7 @@ const (
 	EvWorkerSecurityOverdue  = "worker.update.security_overdue"
 	EvWorkerRebootOverdue    = "worker.reboot.overdue"
 	EvImageStale             = "server.image.stale"
+	EvAgentOutdated          = "server.agent.outdated"
 )
 
 // ConditionEvents is every event the evaluator can emit.
@@ -68,6 +69,7 @@ var ConditionEvents = []string{
 	EvHardwareWHEA, EvNICDegraded, EvDiskWear, EvUpdateSecurityOverdue, EvUpdatePatchMissed, EvRebootOverdue,
 	EvUpdateCheckStale, EvDefenderStale, EvCapacityLow, EvStorageOverprovisioned, EvCheckpointStale, EvTimeDrift,
 	EvForecastDiskFull, EvAgentOverbudget, EvWorkerSecurityOverdue, EvWorkerRebootOverdue, EvImageStale,
+	EvAgentOutdated,
 }
 
 // Thresholds. Named so the rule descriptions and AGENTS.md can cite them.
@@ -126,6 +128,7 @@ type ConditionInput struct {
 	Volumes      []VolumeForecast
 	Images       []structs.ServerImage
 	ImagesInUse  map[string]int // Lattice VMs (not destroyed) per image name
+	AgentLatest  string         // latest lattice-host release, "" when unresolved (APL-1024)
 }
 
 func cond(ev, prio, msg string, fields map[string]any) Condition {
@@ -438,6 +441,7 @@ func EvaluateServer(in ConditionInput) []Condition {
 	}
 
 	out = append(out, StaleImages(in.Images, in.ImagesInUse, now, base)...)
+	out = append(out, OutdatedAgent(s, in.AgentLatest, now, base)...)
 
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Event < out[j].Event })
 	return out
@@ -478,18 +482,44 @@ func StaleImages(imgs []structs.ServerImage, inUse map[string]int, now time.Time
 	return out
 }
 
-// DueDaily drops server.image.stale conditions already emitted for the same
-// server and image within ImageStaleInterval. It returns the conditions to
-// send and the keys to record once they were sent.
+// OutdatedAgent: server.agent.outdated (P3) once the agent has been behind
+// the latest lattice-host release for AgentOutdatedAfter
+// (servers.agent_outdated_since, kept by the alert loop). Nothing while the
+// latest release is unresolved or the agent version is not vX.Y.Z.
+func OutdatedAgent(s structs.Server, latest string, now time.Time, base func(map[string]any) map[string]any) []Condition {
+	if s.AgentOutdatedSince == nil || !AgentOutdated(s.AgentVersion, latest) {
+		return nil
+	}
+	behind := now.Sub(*s.AgentOutdatedSince)
+	if behind <= AgentOutdatedAfter {
+		return nil
+	}
+	days := int(behind.Hours() / 24)
+	return []Condition{cond(EvAgentOutdated, P3,
+		fmt.Sprintf("%s runs lattice-host %s; %s has been out for %d days", s.Name, *s.AgentVersion, latest, days),
+		base(map[string]any{"agent_version": *s.AgentVersion, "latest_version": latest,
+			"outdated_since": s.AgentOutdatedSince.UTC(), "outdated_days": days}))}
+}
+
+// dailyEvents are emitted at most once per ImageStaleInterval per key.
+var dailyEvents = map[string]bool{EvImageStale: true, EvAgentOutdated: true}
+
+// DueDaily drops server.image.stale and server.agent.outdated conditions
+// already emitted for the same server (and image) within
+// ImageStaleInterval. It returns the conditions to send and the keys to
+// record once they were sent.
 func DueDaily(conds []Condition, last map[string]time.Time, now time.Time) ([]Condition, []string) {
 	out := conds[:0:0]
 	var keys []string
 	for _, c := range conds {
-		if c.Event != EvImageStale {
+		if !dailyEvents[c.Event] {
 			out = append(out, c)
 			continue
 		}
 		key := fmt.Sprintf("%v/%v", c.Fields["server_id"], c.Fields["image"])
+		if c.Event == EvAgentOutdated {
+			key = fmt.Sprintf("%v/agent:outdated", c.Fields["server_id"]) // image names have no ':'
+		}
 		if t, ok := last[key]; ok && now.Sub(t) < ImageStaleInterval {
 			continue
 		}

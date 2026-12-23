@@ -77,6 +77,12 @@ type ServerHandler struct {
 	// Ops runs patch and rearm operations (APL-931); it takes their
 	// host_job_status reports.
 	Ops *ServerOps
+	// Tracked starts agent updates and image builds and takes their
+	// host_job_status reports (APL-1024).
+	Tracked *TrackedOps
+	// Releases resolves the latest lattice-host release for
+	// agent_latest_version / agent_outdated (APL-1024); nil leaves them unknown.
+	Releases *ReleaseResolver
 }
 
 func serverIDVar(w http.ResponseWriter, r *http.Request) (int, bool) {
@@ -105,6 +111,21 @@ type ServerView struct {
 	// ImageNames are the distinct golden images the host last reported
 	// (APL-1017); the detail response carries the full list as images.
 	ImageNames []string `json:"image_names"`
+	// AgentLatestVersion is the latest lattice-host release (null until
+	// resolved); AgentOutdated is whether agent_version is behind it
+	// (APL-1024).
+	AgentLatestVersion *string `json:"agent_latest_version"`
+	AgentOutdated      bool    `json:"agent_outdated"`
+}
+
+// view builds a ServerView.
+func (h *ServerHandler) view(s structs.Server, imageNames []string) ServerView {
+	v := ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID), ImageNames: imageNames}
+	if latest := h.Releases.Peek(); latest != "" {
+		v.AgentLatestVersion = &latest
+		v.AgentOutdated = AgentOutdated(s.AgentVersion, latest)
+	}
+	return v
 }
 
 // HandleListServers GET /admin/servers
@@ -125,7 +146,7 @@ func (h *ServerHandler) HandleListServers(w http.ResponseWriter, r *http.Request
 		if names == nil {
 			names = []string{}
 		}
-		out = append(out, ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID), ImageNames: names})
+		out = append(out, h.view(s, names))
 	}
 	responder.New(w, out)
 }
@@ -180,7 +201,7 @@ func (h *ServerHandler) HandleGetServer(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	out := map[string]any{
-		"server":    ServerView{Server: *s, Connected: h.HostHub.IsConnected(id), ImageNames: names},
+		"server":    h.view(*s, names),
 		"images":    images,
 		"live":      nil,
 		"capacity":  sum,
