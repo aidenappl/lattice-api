@@ -58,6 +58,7 @@ const (
 	EvAgentOverbudget        = "server.agent.overbudget"
 	EvWorkerSecurityOverdue  = "worker.update.security_overdue"
 	EvWorkerRebootOverdue    = "worker.reboot.overdue"
+	EvImageStale             = "server.image.stale"
 )
 
 // ConditionEvents is every event the evaluator can emit.
@@ -66,7 +67,7 @@ var ConditionEvents = []string{
 	EvUpdateInstallFailed, EvDiskLow, EvEventCritical, EvCPUContention, EvMemoryLow, EvDiskLatency, EvDiskTemperature,
 	EvHardwareWHEA, EvNICDegraded, EvDiskWear, EvUpdateSecurityOverdue, EvUpdatePatchMissed, EvRebootOverdue,
 	EvUpdateCheckStale, EvDefenderStale, EvCapacityLow, EvStorageOverprovisioned, EvCheckpointStale, EvTimeDrift,
-	EvForecastDiskFull, EvAgentOverbudget, EvWorkerSecurityOverdue, EvWorkerRebootOverdue,
+	EvForecastDiskFull, EvAgentOverbudget, EvWorkerSecurityOverdue, EvWorkerRebootOverdue, EvImageStale,
 }
 
 // Thresholds. Named so the rule descriptions and AGENTS.md can cite them.
@@ -96,6 +97,10 @@ const (
 	RecentWindowMinRows   = 5 // 1-minute rows needed before a rate condition holds
 	CapacityLowMinMemMB   = 4096
 	CapacityLowMinVCPUs   = 2
+	// ImageStaleAfter: the newest build of a golden image is older than
+	// this (APL-1017). Emitted at most once a day per server and image.
+	ImageStaleAfter    = 35 * 24 * time.Hour
+	ImageStaleInterval = 24 * time.Hour
 )
 
 // Condition is one alert that holds now.
@@ -119,6 +124,8 @@ type ConditionInput struct {
 	Capacity     *ServerCapacitySummary
 	VMs          []structs.ServerVM
 	Volumes      []VolumeForecast
+	Images       []structs.ServerImage
+	ImagesInUse  map[string]int // Lattice VMs (not destroyed) per image name
 }
 
 func cond(ev, prio, msg string, fields map[string]any) Condition {
@@ -430,8 +437,66 @@ func EvaluateServer(in ConditionInput) []Condition {
 		}
 	}
 
+	out = append(out, StaleImages(in.Images, in.ImagesInUse, now, base)...)
+
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Event < out[j].Event })
 	return out
+}
+
+// StaleImages: one server.image.stale (P3) per image name whose newest build
+// (built_at) is older than ImageStaleAfter. Images without built_at are not
+// judged. vms_using says whether Lattice VMs run on it.
+func StaleImages(imgs []structs.ServerImage, inUse map[string]int, now time.Time, base func(map[string]any) map[string]any) []Condition {
+	newest := map[string]structs.ServerImage{}
+	var names []string
+	for _, im := range imgs {
+		if im.BuiltAt == nil {
+			continue
+		}
+		cur, ok := newest[im.Name]
+		if !ok {
+			names = append(names, im.Name)
+		}
+		if !ok || im.BuiltAt.After(*cur.BuiltAt) {
+			newest[im.Name] = im
+		}
+	}
+	sort.Strings(names)
+	var out []Condition
+	for _, n := range names {
+		im := newest[n]
+		age := now.Sub(*im.BuiltAt)
+		if age <= ImageStaleAfter {
+			continue
+		}
+		days := int(age.Hours() / 24)
+		out = append(out, cond(EvImageStale, P3,
+			fmt.Sprintf("golden image %s: newest build %s is %d days old", n, im.Version, days),
+			base(map[string]any{"image": n, "version": im.Version, "built_at": im.BuiltAt.UTC(), "age_days": days,
+				"vms_using": inUse[n]})))
+	}
+	return out
+}
+
+// DueDaily drops server.image.stale conditions already emitted for the same
+// server and image within ImageStaleInterval. It returns the conditions to
+// send and the keys to record once they were sent.
+func DueDaily(conds []Condition, last map[string]time.Time, now time.Time) ([]Condition, []string) {
+	out := conds[:0:0]
+	var keys []string
+	for _, c := range conds {
+		if c.Event != EvImageStale {
+			out = append(out, c)
+			continue
+		}
+		key := fmt.Sprintf("%v/%v", c.Fields["server_id"], c.Fields["image"])
+		if t, ok := last[key]; ok && now.Sub(t) < ImageStaleInterval {
+			continue
+		}
+		out = append(out, c)
+		keys = append(keys, key)
+	}
+	return out, keys
 }
 
 // EvaluateWorkers returns the worker update conditions.

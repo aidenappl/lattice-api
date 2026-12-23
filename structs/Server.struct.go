@@ -128,3 +128,16 @@ type ServerVM struct {
 	Managed     bool      `json:"managed"`
 	ObservedAt  time.Time `json:"observed_at"`
 }
+
+// ServerImage is a golden image a host reported in its last host_capacity
+// (APL-1017).
+type ServerImage struct {
+	Name       string     `json:"name"`
+	Version    string     `json:"version"`
+	OS         *string    `json:"os"`
+	Path       *string    `json:"path"`
+	SHA256     *string    `json:"sha256"`
+	SizeBytes  int64      `json:"size_bytes"`
+	BuiltAt    *time.Time `json:"built_at"`
+	ObservedAt time.Time  `json:"observed_at"`
+}

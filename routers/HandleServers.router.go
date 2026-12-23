@@ -102,6 +102,9 @@ func serverOrError(w http.ResponseWriter, id int) (*structs.Server, bool) {
 type ServerView struct {
 	structs.Server
 	Connected bool `json:"connected"`
+	// ImageNames are the distinct golden images the host last reported
+	// (APL-1017); the detail response carries the full list as images.
+	ImageNames []string `json:"image_names"`
 }
 
 // HandleListServers GET /admin/servers
@@ -111,9 +114,18 @@ func (h *ServerHandler) HandleListServers(w http.ResponseWriter, r *http.Request
 		responder.QueryError(w, err, "failed to list servers")
 		return
 	}
+	images, err := query.ListImageNamesByServer(db.DB)
+	if err != nil {
+		responder.QueryError(w, err, "failed to list server images")
+		return
+	}
 	out := make([]ServerView, 0, len(servers))
 	for _, s := range servers {
-		out = append(out, ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID)})
+		names := images[s.ID]
+		if names == nil {
+			names = []string{}
+		}
+		out = append(out, ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID), ImageNames: names})
 	}
 	responder.New(w, out)
 }
@@ -140,8 +152,8 @@ func capacitySummary(s *structs.Server) (*ServerCapacitySummary, error) {
 	return &sum, nil
 }
 
-// HandleGetServer GET /admin/servers/{id}: the server, its live sample and a
-// capacity summary.
+// HandleGetServer GET /admin/servers/{id}: the server, its live sample, a
+// capacity summary and the golden images the host last reported.
 func (h *ServerHandler) HandleGetServer(w http.ResponseWriter, r *http.Request) {
 	id, ok := serverIDVar(w, r)
 	if !ok {
@@ -156,8 +168,20 @@ func (h *ServerHandler) HandleGetServer(w http.ResponseWriter, r *http.Request) 
 		responder.QueryError(w, err, "failed to compute server capacity")
 		return
 	}
+	images, err := query.ListServerImages(db.DB, id)
+	if err != nil {
+		responder.QueryError(w, err, "failed to list server images")
+		return
+	}
+	names := []string{}
+	for _, im := range images {
+		if len(names) == 0 || names[len(names)-1] != im.Name {
+			names = append(names, im.Name)
+		}
+	}
 	out := map[string]any{
-		"server":    ServerView{Server: *s, Connected: h.HostHub.IsConnected(id)},
+		"server":    ServerView{Server: *s, Connected: h.HostHub.IsConnected(id), ImageNames: names},
+		"images":    images,
 		"live":      nil,
 		"capacity":  sum,
 		"connected": h.HostHub.IsConnected(id),

@@ -140,6 +140,16 @@ func VMsFromCapacity(c socket.HostCapacity) []structs.ServerVM {
 
 // HandleHostMessage ingests one frame from a host. host_metrics stays in
 // memory (and goes to admins on topic server:<id>); everything else is stored.
+// ImagesFromCapacity converts host_capacity.images[] (APL-1017).
+func ImagesFromCapacity(c socket.HostCapacity) []structs.ServerImage {
+	out := make([]structs.ServerImage, 0, len(c.Images))
+	for _, im := range c.Images {
+		out = append(out, structs.ServerImage{Name: im.Name, Version: im.Version, OS: hostStr(im.OS), Path: hostStr(im.Path),
+			SHA256: hostStr(im.SHA256), SizeBytes: im.SizeBytes, BuiltAt: im.BuiltAt})
+	}
+	return out
+}
+
 func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg socket.IncomingMessage) error {
 	now := time.Now().UTC()
 	switch msg.Type {
@@ -223,7 +233,10 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 			if err := query.UpsertServerCapacity(tx, serverID, raw, now); err != nil {
 				return err
 			}
-			return query.ReplaceServerVMs(tx, serverID, VMsFromCapacity(c), now)
+			if err := query.ReplaceServerVMs(tx, serverID, VMsFromCapacity(c), now); err != nil {
+				return err
+			}
+			return query.ReplaceServerImages(tx, serverID, ImagesFromCapacity(c), now)
 		}); err != nil {
 			return err
 		}
