@@ -89,6 +89,9 @@ type VMService struct {
 	SSHKeys         []string
 	Guard           VMGuard
 	Now             func() time.Time
+	// Rotator rotates a VM's seed token after its runner joins (nil: no
+	// rotation).
+	Rotator *TokenRotator
 
 	mu        sync.Mutex
 	anomalies []healthscan.Anomaly
@@ -781,6 +784,9 @@ func (s *VMService) provision(ctx context.Context, id int) {
 		s.fail(ctx, vm, "could not revoke old worker tokens")
 		return
 	}
+	if s.Rotator != nil {
+		s.Rotator.Forget(*vm.WorkerID)
+	}
 	plaintext, hash, err := tools.GenerateToken()
 	if err != nil {
 		s.fail(ctx, vm, "could not mint a worker token")
@@ -791,7 +797,7 @@ func (s *VMService) provision(ctx context.Context, id int) {
 		s.fail(ctx, vm, "could not store the worker token")
 		return
 	}
-	upd := query.VMUpdate{WorkerTokenID: &wt.ID}
+	upd := query.VMUpdate{WorkerTokenID: &wt.ID, ClearTokenRotation: true}
 	if s.Unifi != nil && vm.UnifiReservation == nil {
 		used, err := s.liveVMIPs(vm.ID)
 		if err != nil {
@@ -1020,9 +1026,20 @@ func (s *VMService) onFailed(ctx context.Context, vm *structs.VM, op string, j s
 	}
 }
 
-// OnWorkerRegistered marks a VM online on its runner's first registration
-// and has the host eject the token-bearing seed ISO.
-func (s *VMService) OnWorkerRegistered(ctx context.Context, workerID int, ip string) {
+// WorkerRegistration is what a worker's registration tells the VM service:
+// the token its connection authenticated with and its capabilities.
+type WorkerRegistration struct {
+	TokenID      int
+	Capabilities []string
+}
+
+// OnWorkerRegistered marks a VM online on its runner's first registration,
+// has the host eject the token-bearing seed ISO and rotates the seed token.
+// Every registration also completes a rotation waiting for the new token.
+func (s *VMService) OnWorkerRegistered(ctx context.Context, workerID int, ip string, reg WorkerRegistration) {
+	if s.Rotator != nil {
+		s.Rotator.OnAuthenticated(ctx, workerID, reg.TokenID)
+	}
 	vm, err := query.GetJoiningVMByWorker(db.DB, workerID)
 	if err != nil {
 		if !errors.Is(err, query.ErrNotFound) {
@@ -1043,6 +1060,9 @@ func (s *VMService) OnWorkerRegistered(ctx context.Context, workerID int, ip str
 	logger.EventCtx(ctx, logger.LevelInfo, "vm.joined", "vm", "vm runner joined", logger.F{"vm_id": vm.ID, "worker_id": workerID, "server_id": vm.ServerID})
 	if err := s.send(ctx, vm.ServerID, socket.MsgVMSeedDetach, socket.VMRef{JobID: newVMJobID(vm.ID, vmOpSeedDetach), LatticeVMID: int64(vm.ID)}); err != nil {
 		logger.WarnCtx(ctx, "vm", "could not send vm_seed_detach", logger.F{"vm_id": vm.ID, "error": err})
+	}
+	if s.Rotator != nil {
+		s.Rotator.Start(ctx, vm, workerID, reg.Capabilities)
 	}
 	s.broadcast(vm.ID)
 }

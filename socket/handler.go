@@ -69,6 +69,9 @@ type WorkerHandler struct {
 	// AuthFunc validates the worker token and returns the worker ID.
 	// If nil, all connections are rejected.
 	AuthFunc func(r *http.Request) (int, bool)
+	// AuthTokenFunc, when set, is used instead of AuthFunc and also returns
+	// the worker token's id (WorkerSession.TokenID).
+	AuthTokenFunc func(r *http.Request) (workerID, tokenID int, ok bool)
 
 	// ClientIP resolves the address a connection came from, for
 	// WorkerSession.RemoteIP. If nil, it is the TCP peer's host.
@@ -100,12 +103,18 @@ func NewWorkerHandler(hub *WorkerHub) *WorkerHandler {
 }
 
 func (h *WorkerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.AuthFunc == nil {
+	if h.AuthFunc == nil && h.AuthTokenFunc == nil {
 		responder.SendError(w, http.StatusInternalServerError, "auth not configured", errors.New("worker websocket AuthFunc is not set"))
 		return
 	}
 
-	workerID, ok := h.AuthFunc(r)
+	var workerID, tokenID int
+	var ok bool
+	if h.AuthTokenFunc != nil {
+		workerID, tokenID, ok = h.AuthTokenFunc(r)
+	} else {
+		workerID, ok = h.AuthFunc(r)
+	}
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -134,6 +143,7 @@ func (h *WorkerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	session := &WorkerSession{
 		WorkerID:    workerID,
+		TokenID:     tokenID,
 		Conn:        conn,
 		LastSeenAt:  time.Now().UTC(),
 		ConnectedAt: time.Now().UTC(),

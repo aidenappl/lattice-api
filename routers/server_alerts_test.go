@@ -447,7 +447,7 @@ func TestRuleCatalogue(t *testing.T) {
 	names := map[string]bool{}
 	// Keyed by event, or event/data.status for server.patch.finished (one
 	// rule per outcome, APL-931).
-	apiEventRules := map[string]string{"vm.circuit_open": P2,
+	apiEventRules := map[string]string{"vm.circuit_open": P2, "vm.token_rotate_failed": P3,
 		"server.patch.finished/" + OPS_UNREACHABLE: P1, "server.patch.finished/" + OPS_VMS_NOT_BACK: P1,
 		"server.patch.finished/" + OPS_INTERRUPTED: P1, "server.patch.finished/" + OPS_FAILED: P2,
 		"server.patch.finished/" + OPS_BLOCKED: P2,

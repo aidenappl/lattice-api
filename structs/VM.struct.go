@@ -40,8 +40,14 @@ type VM struct {
 	OnlineAt         *time.Time      `json:"online_at"`
 	DestroyedAt      *time.Time      `json:"destroyed_at"`
 	FailedAt         *time.Time      `json:"failed_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
-	CreatedAt        time.Time       `json:"created_at"`
+	// TokenRotation is the seed-token rotation after the runner joined:
+	// pending, rotated, unsupported (the runner lacks token_rotate) or
+	// failed (seed token still valid). Nil before the join.
+	TokenRotation  *string    `json:"token_rotation"`
+	TokenRotatedAt *time.Time `json:"token_rotated_at"`
+	RotatedTokenID *int       `json:"-"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 // VM statuses.

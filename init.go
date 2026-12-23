@@ -142,6 +142,8 @@ func initApp() *appContext {
 	workerHandler.AuthFunc = func(r *http.Request) (int, bool) {
 		return middleware.WorkerTokenAuth(r)
 	}
+	// The token id tells a seed-token rotation which token a reconnect used.
+	workerHandler.AuthTokenFunc = middleware.WorkerTokenAuthWithID
 	// Behind the proxy, the TCP peer is the proxy; this resolves the worker's
 	// own address for worker.connected / worker.disconnected.
 	workerHandler.ClientIP = middleware.ClientIP
@@ -209,6 +211,9 @@ func initApp() *appContext {
 	routers.AgentGuardControls = agentControls
 	serverHandler.VMs = vmService
 	routers.VMs = vmService
+	// APL-930: rotate a VM's seed token once its runner joins.
+	vmService.Rotator = routers.NewTokenRotator(workerHub)
+	vmService.Rotator.Run(context.Background())
 	vmService.Run(context.Background())
 	// APL-931: patch and rearm runs. A restart interrupts any that were
 	// running (maintenance stays on, P1 event).
