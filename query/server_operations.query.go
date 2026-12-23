@@ -28,22 +28,25 @@ type ServerOperation struct {
 	Error           *string         `json:"error"`
 	JobID           *string         `json:"job_id"`
 	AckUnmanagedVMs bool            `json:"ack_unmanaged_vms"`
-	CreatedByUserID *int            `json:"created_by_user_id"`
-	ExpiresAt       time.Time       `json:"expires_at"`
-	StartedAt       *time.Time      `json:"started_at"`
-	FinishedAt      *time.Time      `json:"finished_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	CreatedAt       time.Time       `json:"created_at"`
+	// MoveStateless: the run moves stateless stacks off the server's
+	// workers before maintenance (migration 036).
+	MoveStateless   bool       `json:"move_stateless"`
+	CreatedByUserID *int       `json:"created_by_user_id"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	StartedAt       *time.Time `json:"started_at"`
+	FinishedAt      *time.Time `json:"finished_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 const opColumns = `id, plan_id, kind, server_id, rolling_id, rolling_index, status, step, steps, plan, report, error, job_id,
-	ack_unmanaged_vms, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
+	ack_unmanaged_vms, move_stateless, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
 
 func scanOp(row scanner) (*ServerOperation, error) {
 	var o ServerOperation
 	var steps, plan, report []byte
 	err := row.Scan(&o.ID, &o.PlanID, &o.Kind, &o.ServerID, &o.RollingID, &o.RollingIndex, &o.Status, &o.Step, &steps,
-		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
+		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.MoveStateless, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
 		&o.FinishedAt, &o.UpdatedAt, &o.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -138,8 +141,9 @@ func idList(n int) string { return "(?" + strings.Repeat(",?", n-1) + ")" }
 // rolling run's later servers) are queued. It refuses unless every one is
 // still planned and unexpired and no patch or rearm is running or queued
 // anywhere, nor any operation on one of these servers. Run it in a
-// transaction: a partial update must roll back.
-func StartServerOperations(engine db.Queryable, ids, serverIDs []int, ack bool, now time.Time) (bool, error) {
+// transaction: a partial update must roll back. ack and move are stored on
+// every one (move: move_stateless).
+func StartServerOperations(engine db.Queryable, ids, serverIDs []int, ack, move bool, now time.Time) (bool, error) {
 	if len(ids) == 0 || len(serverIDs) == 0 {
 		return false, nil
 	}
@@ -147,7 +151,7 @@ func StartServerOperations(engine db.Queryable, ids, serverIDs []int, ack bool, 
 	for _, id := range serverIDs {
 		args = append(args, id)
 	}
-	args = append(args, ids[0], ids[0], now, ack)
+	args = append(args, ids[0], ids[0], now, ack, move)
 	for _, id := range ids {
 		args = append(args, id)
 	}
@@ -156,7 +160,7 @@ func StartServerOperations(engine db.Queryable, ids, serverIDs []int, ack bool, 
 		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')
 			AND (kind IN (`+fleetKinds+`) OR server_id IN `+idList(len(serverIDs))+`)) r
 		SET o.status = IF(o.id = ?, 'running', 'queued'), o.started_at = IF(o.id = ?, ?, o.started_at),
-			o.ack_unmanaged_vms = ?
+			o.ack_unmanaged_vms = ?, o.move_stateless = ?
 		WHERE o.id IN `+idList(len(ids))+` AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, args...)
 	if err != nil {
 		return false, err

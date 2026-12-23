@@ -356,7 +356,7 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 				// A missing container back on the worker (redeploy,
 				// recreate): rescan now so missing_container clears within
 				// seconds rather than at the next 5-minute scan (APL-963).
-				if handleContainerSync(msg.Payload) {
+				if handleContainerSync(session.WorkerID, msg.Payload) {
 					scanner.RequestScan()
 				}
 			})
