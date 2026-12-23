@@ -23,7 +23,10 @@ var (
 
 // WorkerSession represents a single connected worker.
 type WorkerSession struct {
-	WorkerID    int
+	WorkerID int
+	// TokenID is the worker_tokens row the connection authenticated with
+	// (0 when the handler has no AuthTokenFunc).
+	TokenID     int
 	Conn        *websocket.Conn
 	LastSeenAt  time.Time
 	ConnectedAt time.Time

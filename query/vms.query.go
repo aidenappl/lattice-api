@@ -17,7 +17,7 @@ import (
 const vmColumns = `id, server_id, worker_id, worker_token_id, name, image, vcpu, ram_mb, disk_gb, mac, ip,
 	unifi_reservation, hv_id, status, step, steps, job_id, attempt, error, drift, console_tail, pending_spec,
 	created_by_user_id, created_by_token_id, agent_session, reason, ref, plan_id, provisioning_at, online_at,
-	destroyed_at, failed_at, destroy_reason, updated_at, created_at`
+	destroyed_at, failed_at, destroy_reason, token_rotation, token_rotated_at, rotated_token_id, updated_at, created_at`
 
 func scanVM(row scanner) (*structs.VM, error) {
 	var v structs.VM
@@ -26,7 +26,7 @@ func scanVM(row scanner) (*structs.VM, error) {
 		&v.DiskGB, &v.MAC, &v.IP, &v.UnifiReservation, &v.HVID, &v.Status, &v.Step, &steps, &v.JobID,
 		&v.Attempt, &v.Error, &v.Drift, &v.ConsoleTail, &pending, &v.CreatedByUserID, &v.CreatedByTokenID,
 		&v.AgentSession, &v.Reason, &v.Ref, &v.PlanID, &v.ProvisioningAt, &v.OnlineAt, &v.DestroyedAt, &v.FailedAt,
-		&v.DestroyReason, &v.UpdatedAt, &v.CreatedAt)
+		&v.DestroyReason, &v.TokenRotation, &v.TokenRotatedAt, &v.RotatedTokenID, &v.UpdatedAt, &v.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +55,12 @@ func GetVMByJob(engine db.Queryable, jobID string) (*structs.VM, error) {
 // GetJoiningVMByWorker is the not-yet-joined VM bound to a worker: a first
 // registration on its token makes it online. The join timeout revokes the
 // token, so a failed VM cannot join late; retry mints a new one.
+// GetVMRotatingToToken is the live VM on a worker whose seed-token rotation
+// minted tokenID and has not completed (pending or failed).
+func GetVMRotatingToToken(engine db.Queryable, workerID, tokenID int) (*structs.VM, error) {
+	return getVM(engine, "worker_id = ? AND rotated_token_id = ? AND token_rotation IN ('pending','failed') AND destroyed_at IS NULL ORDER BY id DESC LIMIT 1", workerID, tokenID)
+}
+
 func GetJoiningVMByWorker(engine db.Queryable, workerID int) (*structs.VM, error) {
 	return getVM(engine, "worker_id = ? AND online_at IS NULL AND status IN ('pending','provisioning') ORDER BY id DESC LIMIT 1", workerID)
 }
@@ -145,6 +151,11 @@ type VMUpdate struct {
 	PendingSpec                                                                json.RawMessage
 	ClearError, ClearDrift, ClearPendingSpec, ClearUnifi                       bool
 	ProvisioningAt, OnlineAt, DestroyedAt, FailedAt                            *time.Time
+	// Seed-token rotation. ClearTokenRotation resets all three (a new seed).
+	TokenRotation      *string
+	TokenRotatedAt     *time.Time
+	RotatedTokenID     *int
+	ClearTokenRotation bool
 }
 
 func UpdateVM(engine db.Queryable, id int, u VMUpdate) error {
@@ -219,6 +230,18 @@ func UpdateVM(engine db.Queryable, id int, u VMUpdate) error {
 	}
 	if u.FailedAt != nil {
 		add("failed_at", *u.FailedAt)
+	}
+	if u.ClearTokenRotation {
+		sets = append(sets, "token_rotation = NULL", "token_rotated_at = NULL", "rotated_token_id = NULL")
+	}
+	if u.TokenRotation != nil {
+		add("token_rotation", *u.TokenRotation)
+	}
+	if u.TokenRotatedAt != nil {
+		add("token_rotated_at", *u.TokenRotatedAt)
+	}
+	if u.RotatedTokenID != nil {
+		add("rotated_token_id", *u.RotatedTokenID)
 	}
 	if len(sets) == 0 {
 		return nil

@@ -233,7 +233,20 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			logWorkerWriteErr("worker info update", session.WorkerID, query.UpdateWorkerInfo(db.DB, session.WorkerID, osStr, arch, dockerVersion, ipAddress, runnerVersion))
 			// APL-930: a VM's runner registering on its seed token marks the VM online.
 			if routers.VMs != nil {
-				routers.VMs.OnWorkerRegistered(ctx, session.WorkerID, ipAddress)
+				routers.VMs.OnWorkerRegistered(ctx, session.WorkerID, ipAddress, routers.WorkerRegistration{
+					TokenID: session.TokenID, Capabilities: routers.ParseCapabilities(msg.Payload)})
+			}
+
+		case socket.MsgTokenRotated:
+			// APL-930: the runner's answer to token_rotate (never carries a token).
+			if routers.VMs != nil && routers.VMs.Rotator != nil {
+				reqID, _ := msg.Payload["request_id"].(string)
+				if reqID == "" {
+					reqID = msg.RequestID
+				}
+				ok, _ := msg.Payload["ok"].(bool)
+				errMsg, _ := msg.Payload["error"].(string)
+				routers.VMs.Rotator.OnReply(ctx, session.WorkerID, reqID, ok, errMsg)
 			}
 
 		case socket.MsgDeploymentProgress:

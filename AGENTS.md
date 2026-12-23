@@ -189,7 +189,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `query/vm_token_rotation_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -604,7 +604,9 @@ not honoured.
 
 **Worker auth** is entirely separate: `WorkerTokenAuth` reads `X-Worker-Token` (or `?token=` on
 the WebSocket upgrade, since browsers/clients can't set headers on the handshake), SHA-256 hashes
-it, and looks it up in `worker_tokens` to resolve a `worker_id`.
+it, and looks it up in `worker_tokens` to resolve a `worker_id`. The socket handler uses
+`WorkerTokenAuthWithID` (`WorkerHandler.AuthTokenFunc`), which also returns the token's id into
+`WorkerSession.TokenID`, so a VM's seed-token rotation can tell which token a reconnect used.
 
 **Host auth** (APL-923) is a fourth, equally separate credential: `HostTokenAuth` reads
 `X-Host-Token` (or `?token=`, honoured **only** on a WebSocket upgrade), SHA-256 hashes it and looks
@@ -721,8 +723,9 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 
 | Direction | Message types |
 |-----------|---------------|
-| **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
-| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
+| **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, `token_rotate` (only to runners whose
+`registration.capabilities` lists `token_rotate`; APL-930), exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
+| **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `token_rotated` (reply to `token_rotate`: `{request_id, ok, error?}`), `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
 | **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker) |
 
 ### Servers and the host protocol (APL-921 / APL-923)
@@ -880,9 +883,30 @@ Inert until someone plans a VM.
   `instance_id = <name>-<attempt>`); send `vm_create`; status `provisioning`. Never log a rendered
   seed or the token. Steps land in `vms.steps` (last 100). The runner's first `registration` on
   that worker marks the VM `online` (IP from the registration when UniFi is off) and sends
-  `vm_seed_detach`. No join within 10 min (`VMJoinTimeout`), or a failed `vm_create`, marks it
+  `vm_seed_detach`, then rotates the seed token (below). No join within 10 min (`VMJoinTimeout`), or a failed `vm_create`, marks it
   `failed`, revokes the token, and fetches `vm_console` (200 lines) into `console_tail`, redacted
   (`RedactConsole`: 48+ hex runs and anything after `WORKER_TOKEN=`).
+- **Seed-token rotation** (`routers/vm_token_rotation.go`, `TokenRotator`; migration 038). The
+  seed ISO carries the worker token, so right after `vm.joined` the token is replaced. Runner
+  capabilities come from `registration.payload.capabilities` (a missing field is `[]`).
+  - **Runner lists `token_rotate`:** mint a worker token like provisioning does
+    (`tools.GenerateToken`, row named `vm rotated (vm <id>)`), record `token_rotation: "pending"`
+    and `rotated_token_id`, and send `token_rotate` (envelope `request_id`, also in the payload;
+    payload `token`). The runner answers `token_rotated {request_id, ok, error?}`, then closes and
+    redials with the new token. The **seed token is revoked only when a registration arrives on a
+    connection authenticated with the new token** (`WorkerSession.TokenID`); an `ok` reply alone
+    revokes nothing. Then `token_rotation: "rotated"`, `token_rotated_at`, event `vm.token_rotated`.
+  - **No reply or reconnect within 2 min** (`TokenRotateTimeout`; `TokenRotator.Tick` every 5 s),
+    or an `ok: false` reply: one retry with the same token and a new `request_id`; then
+    `token_rotation: "failed"` and event `vm.token_rotate_failed` (`priority: P3`, `reason`,
+    `attempts`, `acked`; rule in `deploy/monitor-rules/server-alerts.json`). **The seed token stays
+    valid**, and so does the minted one: a later reconnect on it (found by
+    `GetVMRotatingToToken`, so also after an API restart) still completes the rotation.
+  - **Runner without the capability:** `token_rotation: "unsupported"`, one warning event
+    `vm.token_rotate_unsupported`; nothing is sent and the seed token stays valid.
+  - VM detail and lists carry `token_rotation` (`null` before the join, `pending`, `rotated`,
+    `failed`, `unsupported`) and `token_rotated_at`. A retry's new seed clears all three columns.
+    Neither token is ever logged or put in an event.
 - **Actions** (admin): start (stopped), stop `{force?, timeout_s?}`, resize (growth re-fitted under
   the server lock as a delta; disks never shrink; applied when the host succeeds), retry (failed:
   `vm_delete` first, since the old seed carries a revoked token, then provisioning with attempt+1),
@@ -893,8 +917,8 @@ Inert until someone plans a VM.
   connected host's observed VMs (`vms.drift`: missing on host, power state, vCPU), orphans (host
   VMs marked `lattice-vm:<id>` no live VM owns) as `vm_drift`/`vm_orphan` entries in
   `GET /admin/anomalies`, and purging unused plans older than a day.
-- **Monitor events**: `vm.plan`, `vm.create`, `vm.failed`, `vm.destroy`, plus `vm.joined` and
-  `vm.drift`.
+- **Monitor events**: `vm.plan`, `vm.create`, `vm.failed`, `vm.destroy`, plus `vm.joined`,
+  `vm.drift`, `vm.token_rotated`, `vm.token_rotate_failed` (P3) and `vm.token_rotate_unsupported`.
 - **Guard:** `VMService.Guard(ctx, VMGuardRequest)` runs before every operation (create and
   resize call it again inside their locked transaction, with the fit and the server's budgets).
   `VMActor` carries the user, the API token id and scopes, and `X-Agent-Session`. Production uses
@@ -2283,6 +2307,9 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-929: agent guard against real tables (kill switch, quota, rate limit, host share, circuit)
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run TestAgentGuardWithDB -v ./routers/
+# APL-930: VM seed-token rotation columns (038) and the unfinished-rotation lookup
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run TestVMTokenRotationColumns -v ./query/
 docker rm -f lattice-it-db
 ```
 

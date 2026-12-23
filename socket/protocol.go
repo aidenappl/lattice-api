@@ -26,6 +26,9 @@ const (
 	// every 6 h and 30 s after start.
 	MsgWorkerUpdates = "worker_updates"
 	MsgLifecycleLog  = "lifecycle_log"
+	// MsgTokenRotated answers token_rotate: payload {request_id, ok, error?}
+	// (APL-930). On ok it is the last message on the old socket.
+	MsgTokenRotated = "token_rotated"
 )
 
 // Orchestrator -> Worker message types
@@ -53,6 +56,10 @@ const (
 	MsgRemoveNetwork  = "remove_network"
 	MsgForceRemove    = "force_remove"
 	MsgDeploymentPing = "deployment_ping"
+	// MsgTokenRotate replaces the runner's worker token: payload {token},
+	// request_id on the envelope. Only for runners whose registration lists
+	// the token_rotate capability (APL-930).
+	MsgTokenRotate = "token_rotate"
 )
 
 // Worker -> Orchestrator response types for volume/network queries

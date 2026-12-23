@@ -220,19 +220,27 @@ func RequireEditor(next http.HandlerFunc) http.HandlerFunc {
 // WebSocket clients cannot set custom headers during the HTTP upgrade handshake.
 // Returns the worker_id on success.
 func WorkerTokenAuth(r *http.Request) (int, bool) {
+	workerID, _, ok := WorkerTokenAuthWithID(r)
+	return workerID, ok
+}
+
+// WorkerTokenAuthWithID is WorkerTokenAuth that also returns the token's
+// worker_tokens id, so a seed-token rotation can tell which token a
+// reconnect used (APL-930).
+func WorkerTokenAuthWithID(r *http.Request) (int, int, bool) {
 	token := r.Header.Get("X-Worker-Token")
 	// Allow query param only for WebSocket upgrades (clients can't set headers)
 	if token == "" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
-		return 0, false
+		return 0, 0, false
 	}
 
 	hash := tools.HashToken(token)
 	wt, err := query.GetWorkerTokenByHash(db.DB, hash)
 	if err != nil || wt == nil || !wt.Active {
-		return 0, false
+		return 0, 0, false
 	}
 
 	// Update last_used_at. Not worth refusing the worker over, but a token
@@ -241,7 +249,7 @@ func WorkerTokenAuth(r *http.Request) (int, bool) {
 		logger.WarnCtx(r.Context(), "auth", "could not record worker token use", logger.F{"worker_token_id": wt.ID, "worker_id": wt.WorkerID, "error": err})
 	}
 
-	return wt.WorkerID, true
+	return wt.WorkerID, wt.ID, true
 }
 
 // API token scope model. A token's Scopes column is a comma-separated list of
