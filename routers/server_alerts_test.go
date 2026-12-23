@@ -408,8 +408,8 @@ func TestMonitorSink(t *testing.T) {
 
 // TestRuleCatalogue keeps deploy/monitor-rules/server-alerts.json and the
 // evaluator in step: every event has a rule for each priority it is emitted
-// at, every rule matches an emitted event, and only server.offline starts
-// enabled.
+// at, every rule matches an emitted event, and only server.offline and
+// server.image.stale start enabled.
 func TestRuleCatalogue(t *testing.T) {
 	raw, err := os.ReadFile("../deploy/monitor-rules/server-alerts.json")
 	if err != nil {
@@ -500,8 +500,11 @@ func TestRuleCatalogue(t *testing.T) {
 		if r.EvalSeconds < 120 {
 			t.Errorf("%q: evaluation interval %d s is under two evaluator ticks", r.Name, r.EvalSeconds)
 		}
-		if r.Enabled != (r.Event == EvServerOffline) {
-			t.Errorf("%q: enabled = %v; only server.offline starts enabled", r.Name, r.Enabled)
+		if r.Enabled != (r.Event == EvServerOffline || r.Event == EvImageStale) {
+			t.Errorf("%q: enabled = %v; only server.offline and server.image.stale start enabled", r.Name, r.Enabled)
+		}
+		if r.Event == EvImageStale && r.Priority != P3 {
+			t.Errorf("%q: server.image.stale is P3, got %s", r.Name, r.Priority)
 		}
 		if !slices.Equal(r.NotificationIDs, []string{"887626ec-a696-4fe1-9ce0-699d3238db54"}) {
 			t.Errorf("%q: notification channels %v", r.Name, r.NotificationIDs)

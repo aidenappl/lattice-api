@@ -34,6 +34,9 @@ const (
 	ErrCodeHostLimit            = 4109
 	ErrCodeRefRequired          = 4110
 	ErrCodeImageNotAllowed      = 4111
+	// ErrCodeImageNotFound: the server (or, for "auto", every eligible
+	// server) reports images but not the requested one. People too.
+	ErrCodeImageNotFound = 4112
 )
 
 // Settings.
