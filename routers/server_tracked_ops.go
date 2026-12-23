@@ -195,6 +195,11 @@ func (t *TrackedOps) HandleAgentUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Refuse before asking GitHub for the latest release.
+	if reason, msg := TrackedRefusal(s, socket.HostModuleAgentUpdate, t.Hosts.IsConnected(s.ID)); reason != "" {
+		refuse(w, s, reason, msg, map[string]any{"module": socket.HostModuleAgentUpdate})
+		return
+	}
 	version := strings.TrimSpace(body.Version)
 	if version == "" {
 		latest, err := t.Releases.Latest(r.Context())
