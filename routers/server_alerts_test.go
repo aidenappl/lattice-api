@@ -450,7 +450,10 @@ func TestRuleCatalogue(t *testing.T) {
 	apiEventRules := map[string]string{"vm.circuit_open": P2, "vm.token_rotate_failed": P3,
 		"server.patch.finished/" + OPS_UNREACHABLE: P1, "server.patch.finished/" + OPS_VMS_NOT_BACK: P1,
 		"server.patch.finished/" + OPS_INTERRUPTED: P1, "server.patch.finished/" + OPS_FAILED: P2,
-		"server.patch.finished/" + OPS_BLOCKED: P2}
+		"server.patch.finished/" + OPS_BLOCKED: P2,
+
+		// APL-1024: agent update and image build failures.
+		EvAgentUpdateFailed: P2, EvImageBuildFailed: P2}
 	apiSeen := map[string]int{}
 	for _, r := range doc.Rules {
 		if names[r.Name] {
@@ -500,11 +503,11 @@ func TestRuleCatalogue(t *testing.T) {
 		if r.EvalSeconds < 120 {
 			t.Errorf("%q: evaluation interval %d s is under two evaluator ticks", r.Name, r.EvalSeconds)
 		}
-		if r.Enabled != (r.Event == EvServerOffline || r.Event == EvImageStale) {
-			t.Errorf("%q: enabled = %v; only server.offline and server.image.stale start enabled", r.Name, r.Enabled)
+		if r.Enabled != (r.Event == EvServerOffline || r.Event == EvImageStale || r.Event == EvAgentOutdated) {
+			t.Errorf("%q: enabled = %v; only server.offline, server.image.stale and server.agent.outdated start enabled", r.Name, r.Enabled)
 		}
-		if r.Event == EvImageStale && r.Priority != P3 {
-			t.Errorf("%q: server.image.stale is P3, got %s", r.Name, r.Priority)
+		if (r.Event == EvImageStale || r.Event == EvAgentOutdated) && r.Priority != P3 {
+			t.Errorf("%q: %s is P3, got %s", r.Name, r.Event, r.Priority)
 		}
 		if !slices.Equal(r.NotificationIDs, []string{"887626ec-a696-4fe1-9ce0-699d3238db54"}) {
 			t.Errorf("%q: notification channels %v", r.Name, r.NotificationIDs)

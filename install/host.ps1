@@ -126,19 +126,34 @@ if ($LASTEXITCODE -ne 0) {
 $IsDomainController = (Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4
 
 Step 'Installing the service'
+# lattice-host 'service install' refuses an existing service, so a re-run
+# keeps the registered one (same exe path) and only fixes what is below.
+$ServiceExists = [bool](Get-Service -Name 'LatticeHost' -ErrorAction SilentlyContinue)
 if ($IsDomainController) {
     Write-Host 'warning: domain controller: the agent runs as LocalSystem, since DCs have no local groups for a virtual account' -ForegroundColor Yellow
-    & $ExePath service install --no-start --account LocalSystem
-    if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+    if (-not $ServiceExists) {
+        & $ExePath service install --no-start --account LocalSystem
+        if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
+    }
     $startName = (Get-CimInstance Win32_Service -Filter "Name='LatticeHost'").StartName
     if ($startName -ne 'LocalSystem') {
         & sc.exe config LatticeHost obj= LocalSystem | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail 'could not set the LatticeHost service to run as LocalSystem' }
     }
-} else {
+} elseif (-not $ServiceExists) {
     & $ExePath service install --no-start
     if ($LASTEXITCODE -ne 0) { Fail 'service install failed' }
 }
+
+# Restart on failure (10 s, 30 s, 60 s; the count resets daily), also after a
+# non-crash exit. The agent's self-update (host_update, APL-1024) exits after
+# swapping its exe and relies on these to start the new one; lattice-host
+# 'service install' sets the same, and older installs or a re-run get them
+# here.
+& sc.exe failure LatticeHost reset= 86400 actions= restart/10000/restart/30000/restart/60000 | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail 'could not set the LatticeHost recovery actions' }
+& sc.exe failureflag LatticeHost 1 | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail 'could not enable recovery on non-crash failures' }
 
 # The service runs as the virtual account NT SERVICE\LatticeHost, which only
 # exists once the service does. It reads Hyper-V, performance counters and
@@ -169,6 +184,16 @@ foreach ($g in $Groups) {
     } catch {
         Fail "could not add $ServiceAccount to '$($group.Name)': $($_.Exception.Message)"
     }
+}
+
+# host_update (APL-1024) downloads the new exe beside the running one and
+# swaps them, so the service account needs modify on the install dir.
+# SYSTEM and Administrators keep full control (granted explicitly too);
+# inheritance from Program Files stays. On a DC the service is SYSTEM.
+if (-not $IsDomainController) {
+    Step "Granting $ServiceAccount modify on $InstallDir (agent self-update)"
+    & icacls.exe $InstallDir /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)M" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "could not grant $ServiceAccount modify on $InstallDir" }
 }
 
 # join wrote host.yaml and host-token.bin (DPAPI, machine scope) here.

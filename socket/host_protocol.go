@@ -40,6 +40,8 @@ const (
 	MsgUpdatesInstall = "updates_install"
 	MsgLicenceRearm   = "licence_rearm"
 	MsgHostReboot     = "host_reboot"
+	MsgHostUpdate     = "host_update" // APL-1024, module agent.update
+	MsgImageBuild     = "image_build" // APL-928, module images.build
 )
 
 // HostErrModuleNotWritable is host_job_status.error for a refused command.
@@ -409,6 +411,73 @@ type HostLicence struct {
 	ExpiresAt       *time.Time `json:"expires_at"`
 	RearmsRemaining *int       `json:"rearms_remaining"`
 }
+
+// ---- Agent self-update (APL-1024, lattice-host selfupdate/) ----
+
+// HostModuleAgentUpdate is host_update's writable module.
+const HostModuleAgentUpdate = "agent.update"
+
+// HostUpdate is host_update: replace lattice-host with release Version
+// (vX.Y.Z, downloaded from GitHub release assets) and restart through the
+// SCM's recovery actions. The same version succeeds at once (detail.noop);
+// an older one fails downgrade_refused unless AllowDowngrade. Progress is
+// host_job_status running with step downloading, verifying, swapping,
+// restarting. The final succeeded (step restarting, detail {version,
+// from_version, starts}) comes from the NEW process once it is connected;
+// failed update_rolled_back comes from the old one, restored, when the new
+// binary crashed twice or did not connect within 5 minutes of the swap.
+type HostUpdate struct {
+	JobID          string `json:"job_id"`
+	Version        string `json:"version"`
+	AllowDowngrade bool   `json:"allow_downgrade,omitempty"`
+}
+
+// host_update steps.
+const (
+	HostStepDownloading = "downloading"
+	HostStepVerifying   = "verifying"
+	HostStepSwapping    = "swapping"
+	HostStepRestarting  = "restarting"
+)
+
+// host_update errors in host_job_status.error (besides bad_request, vm_busy
+// and module_not_writable).
+const (
+	HostErrUpdateRolledBack      = "update_rolled_back"
+	HostErrUpdateInterrupted     = "update_interrupted"
+	HostErrChecksumMismatch      = "checksum_mismatch"
+	HostErrVersionMismatch       = "version_mismatch"
+	HostErrDowngradeRefused      = "downgrade_refused"
+	HostErrInstallDirNotWritable = "install_dir_not_writable"
+	HostErrRestartNotArmed       = "restart_not_armed"
+	HostErrNotAService           = "not_a_service"
+	HostErrSwapFailed            = "swap_failed"
+)
+
+// ---- Golden-image build (APL-928, lattice-host imagebuild/) ----
+
+// HostModuleImagesBuild is image_build's writable module.
+const HostModuleImagesBuild = "images.build"
+
+// ImageBuild is image_build: rebuild a golden image on the host from
+// Ubuntu's cloud image and register it. Image is "ubuntu-2404" (the only
+// one); RunnerRef "latest" (the default) or vX.Y.Z. Progress is
+// host_job_status running, step build, detail {line, minutes, state} at
+// most every 15 s; succeeded carries {image, version, build_dir,
+// runner_ref, minutes}; failed image_build_failed carries {message,
+// console: the last 40 build-VM console lines, redacted}. One build or
+// Windows maintenance command at a time (vm_busy).
+type ImageBuild struct {
+	JobID     string `json:"job_id"`
+	Image     string `json:"image"`
+	RunnerRef string `json:"runner_ref,omitempty"`
+}
+
+// image_build step and error.
+const (
+	HostStepBuild           = "build"
+	HostErrImageBuildFailed = "image_build_failed"
+)
 
 // Maintenance errors in host_job_status.error.
 const (

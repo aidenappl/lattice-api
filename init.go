@@ -219,6 +219,9 @@ func initApp() *appContext {
 	// running (maintenance stays on, P1 event).
 	serverHandler.Ops = &routers.ServerOps{HostHub: hostHub, WorkerHub: workerHub, VMs: vmService}
 	serverHandler.Ops.Recover(context.Background())
+	serverHandler.Releases = &routers.ReleaseResolver{}
+	serverHandler.Tracked = &routers.TrackedOps{Hosts: hostHub, Releases: serverHandler.Releases}
+	serverHandler.Tracked.Run(context.Background())
 	hostHandler := socket.NewHostHandler(hostHub)
 	hostHandler.AuthFunc = middleware.HostTokenAuth
 	hostHandler.ClientIP = middleware.ClientIP

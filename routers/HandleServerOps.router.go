@@ -261,14 +261,18 @@ func (s *ServerOps) HandleRunRollingPatch(w http.ResponseWriter, r *http.Request
 	s.startRun(w, r, OP_PATCH, ops, body.ConfirmNames, body.AckUnmanagedVMs)
 }
 
-// HandleListServerOperations GET /admin/servers/operations?server_id=&status=
+// HandleListServerOperations GET /admin/servers/operations?server_id=&status=&kind=
 func HandleListServerOperations(w http.ResponseWriter, r *http.Request) {
 	sid, _ := strconv.Atoi(r.URL.Query().Get("server_id")) // absent or bad = every server
 	var statuses []string
 	if st := r.URL.Query().Get("status"); st != "" {
 		statuses = strings.Split(st, ",")
 	}
-	ops, err := query.ListServerOperations(db.DB, sid, statuses, 50)
+	var kinds []string
+	if k := r.URL.Query().Get("kind"); k != "" {
+		kinds = strings.Split(k, ",")
+	}
+	ops, err := query.ListServerOperationsFiltered(db.DB, sid, statuses, kinds, 50)
 	if err != nil {
 		responder.QueryError(w, err, "failed to list operations")
 		return

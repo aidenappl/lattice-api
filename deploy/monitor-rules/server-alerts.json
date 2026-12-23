@@ -1,5 +1,5 @@
 {
-  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline and server.image.stale (APL-1017, P3, emitted at most once a day per server and image) starts disabled: enable each once every server reports the data it needs. Exceptions: the server.patch.finished outcome rules (APL-931, one per data.status), vm.circuit_open (APL-929) and vm.token_rotate_failed (APL-930, P3) are emitted by lattice-api as service lattice-api and start enabled (vm.circuit_open at most hourly). query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
+  "_comment": "APL-925 server alert rules for Monitor (zone appleby, project default). lattice-api emits each event (service lattice-host) once a minute while its condition holds; a rule fires on the first event and resolves when they stop. Apply with deploy/monitor-rules/apply.sh (dry run by default). Every rule except server.offline, server.image.stale (APL-1017, P3, emitted at most once a day per server and image) and server.agent.outdated (APL-1024, P3, at most once a day per server) starts disabled: enable each once every server reports the data it needs. Exceptions: the server.patch.finished outcome rules (APL-931, one per data.status), server.agent.update.failed and server.image.build.failed (APL-1024), vm.circuit_open (APL-929) and vm.token_rotate_failed (APL-930, P3) are emitted by lattice-api as service lattice-api and start enabled (vm.circuit_open at most hourly). query_filters and notification_channel_ids are arrays here; apply.sh serialises them as Monitor's API expects.",
   "rules": [
     {
       "name": "lattice-host: Server offline",
@@ -1251,6 +1251,96 @@
       "evaluation_interval_seconds": 600,
       "for_seconds": 0,
       "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-host: Agent outdated (P3)",
+      "event": "server.agent.outdated",
+      "description": "The server's lattice-host agent has been behind the latest lattice-host release (github.com/aidenappl/lattice-host/releases/latest) for more than 7 days. Update it from the server page (Update agent, POST /admin/servers/{id}/agent/update) at https://lattice.appleby.cloud/servers. Emitted at most once a day per server (APL-1024).",
+      "type": "threshold",
+      "priority": "P3",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-host"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.agent.outdated"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 86400,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: agent update failed",
+      "event": "server.agent.update.failed",
+      "description": "A lattice-host self-update (host_update) failed: data.error is the host's code (update_rolled_back: the new agent crashed twice or did not connect within 5 minutes and the old one was restored; checksum_mismatch, version_mismatch, install_dir_not_writable, restart_not_armed, not_a_service, vm_busy, timed_out) and data.message the detail. The host keeps the agent it reports in agent_version. Run log: GET /admin/servers/operations?kind=agent_update and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per update (APL-1024).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.agent.update.failed"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
+      "notification_channel_ids": [
+        "887626ec-a696-4fe1-9ce0-699d3238db54"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "lattice-api: image build failed",
+      "event": "server.image.build.failed",
+      "description": "A golden-image build (image_build) on a host failed: data.error is image_build_failed, vm_busy, bad_request or timed_out, data.message the detail; the operation's report holds the last 40 build-VM console lines. The previous image stays registered. Run log: GET /admin/servers/operations?kind=image_build and https://lattice.appleby.cloud/servers. Emitted by lattice-api (service lattice-api) once per build (APL-1024).",
+      "type": "threshold",
+      "priority": "P2",
+      "query_filters": [
+        {
+          "field": "service",
+          "operator": "eq",
+          "value": "lattice-api"
+        },
+        {
+          "field": "name",
+          "operator": "eq",
+          "value": "server.image.build.failed"
+        }
+      ],
+      "metric": "count",
+      "field": "",
+      "condition": "gte",
+      "threshold": 1,
+      "evaluation_interval_seconds": 600,
+      "for_seconds": 0,
+      "cooldown_seconds": 3600,
       "notification_channel_ids": [
         "887626ec-a696-4fe1-9ce0-699d3238db54"
       ],
