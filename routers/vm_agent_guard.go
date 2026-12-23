@@ -37,6 +37,9 @@ const (
 	// ErrCodeImageNotFound: the server (or, for "auto", every eligible
 	// server) reports images but not the requested one. People too.
 	ErrCodeImageNotFound = 4112
+	// ErrCodeServerPlanExpired: a server patch or rearm run's plan expired
+	// or was already used (data.code "plan_expired"; VM plans use 4108).
+	ErrCodeServerPlanExpired = 4113
 )
 
 // Settings.

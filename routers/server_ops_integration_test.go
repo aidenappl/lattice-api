@@ -34,21 +34,21 @@ func TestServerOperationsWithDB(t *testing.T) {
 	c := ins(3, 0, now.Add(time.Hour), nil)
 	expired := ins(4, 0, now.Add(-time.Minute), nil)
 
-	if ok, err := query.StartServerOperations(db.DB, []int{expired}, []int{4}, false, now); err != nil || ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{expired}, []int{4}, false, false, now); err != nil || ok {
 		t.Fatalf("an expired plan is not started: %v %v", ok, err)
 	}
 	// A rolling run starts its first server and queues the rest in one go
 	// (APL-1024: before, the queue step refused because the first one ran).
-	if ok, err := query.StartServerOperations(db.DB, []int{a, b}, []int{1, 2}, true, now); err != nil || !ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{a, b}, []int{1, 2}, true, true, now); err != nil || !ok {
 		t.Fatalf("start a, queue b: %v %v", ok, err)
 	}
-	if op, _ := query.GetServerOperation(db.DB, b); op == nil || op.Status != OPS_QUEUED || !op.AckUnmanagedVMs {
+	if op, _ := query.GetServerOperation(db.DB, b); op == nil || op.Status != OPS_QUEUED || !op.AckUnmanagedVMs || !op.MoveStateless {
 		t.Fatalf("b is queued: %+v", op)
 	}
-	if ok, err := query.StartServerOperations(db.DB, []int{c}, []int{3}, false, now); err != nil || ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{c}, []int{3}, false, false, now); err != nil || ok {
 		t.Fatalf("a second patch is refused while one runs: %v %v", ok, err)
 	}
-	if ok, err := query.StartServerOperations(db.DB, []int{a}, []int{1}, true, now); err != nil || ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{a}, []int{1}, true, true, now); err != nil || ok {
 		t.Fatal("a plan runs once")
 	}
 
@@ -62,7 +62,7 @@ func TestServerOperationsWithDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	var steps []query.OpStep
-	if err := json.Unmarshal(op.Steps, &steps); err != nil || len(steps) != 2 || steps[1].Step != STEP_DRAIN_CHECK || !op.AckUnmanagedVMs {
+	if err := json.Unmarshal(op.Steps, &steps); err != nil || len(steps) != 2 || steps[1].Step != STEP_DRAIN_CHECK || !op.AckUnmanagedVMs || !op.MoveStateless {
 		t.Fatalf("steps %s (%v), ack %v", op.Steps, err, op.AckUnmanagedVMs)
 	}
 
@@ -92,7 +92,7 @@ func TestServerOperationsWithDB(t *testing.T) {
 	if ops, err := query.ListServerOperations(db.DB, 0, []string{OPS_INTERRUPTED}, 10); err != nil || len(ops) != 1 {
 		t.Fatalf("list: %v %v", ops, err)
 	}
-	if ok, err := query.StartServerOperations(db.DB, []int{c}, []int{3}, false, now); err != nil || !ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{c}, []int{3}, false, false, now); err != nil || !ok {
 		t.Fatalf("c can run once nothing else does: %v %v", ok, err)
 	}
 }
@@ -131,11 +131,11 @@ func TestTrackedOperationsWithDB(t *testing.T) {
 		}
 		return id
 	}
-	if ok, err := query.StartServerOperations(db.DB, []int{plan(11)}, []int{11}, false, now); err != nil || ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{plan(11)}, []int{11}, false, false, now); err != nil || ok {
 		t.Fatalf("a patch waits for the update on its server: %v %v", ok, err)
 	}
 	p13 := plan(13)
-	if ok, err := query.StartServerOperations(db.DB, []int{p13}, []int{13}, false, now); err != nil || !ok {
+	if ok, err := query.StartServerOperations(db.DB, []int{p13}, []int{13}, false, false, now); err != nil || !ok {
 		t.Fatalf("a patch elsewhere runs alongside: %v %v", ok, err)
 	}
 	if _, ok := track(OP_AGENT_UPDATE, 13); ok {

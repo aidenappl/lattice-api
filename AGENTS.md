@@ -191,7 +191,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `routers/server_ops_move_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -919,8 +919,9 @@ Inert until someone plans a VM.
 ### Server patching and licence rearm (APL-931)
 
 `routers/server_patch_plan.go` (pure planner), `routers/server_ops.go` (`ServerOps`, the run) and
-`routers/HandleServerOps.router.go`; table `server_operations` (migration 034: plan, status, current
-`step`, JSON `steps` log, `report`). **Session admin only** (`RequireSessionAdmin`, pinned by
+`routers/HandleServerOps.router.go`, stack moves in `routers/stack_moves.go`; table
+`server_operations` (migration 034: plan, status, current `step`, JSON `steps` log, `report`;
+migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdmin`, pinned by
 `TestVMRoutesAreScopeGated`): no API token, so no agent or MCP tool, plans or runs one.
 
 - **Plan** (`POST /admin/servers/{id}/patch/plan`, `/rearm/plan`, or `POST /admin/servers/patch/plan
@@ -935,23 +936,68 @@ Inert until someone plans a VM.
   down with the host, so a running one sets `requires_unmanaged_ack`. `estimated_downtime` is rough
   (VM shutdown + install/rearm + reboot + VM start). `blockers` lists every reason it cannot run;
   `ready` is no blockers. A plan lives 15 minutes and runs once.
-- **v1 never moves stacks.** Any active stack or managed database left on an affected worker is a
-  blocker: the run is refused (`409`, `data.refusals` per server) until the operator moves them
-  (change the stack's worker and deploy). Automatic moves for stateless stacks are a follow-up.
-- **Run** (`POST /admin/servers/{id}/patch {plan_id, confirm_name, ack_unmanaged_vms?}`, same for
-  `/rearm`; rolling `POST /admin/servers/patch {rolling_id, confirm_names[], ack_unmanaged_vms?}`):
-  re-plans fresh and refuses on any blocker, a missing ack, a wrong server name, a used or expired
-  plan, or **another patch or rearm running or queued anywhere** (one at a time across the fleet), or
-an agent update or image build on one of its servers. `StartServerOperations` claims the first server
-and queues a rolling run's others in one statement. Steps
-  (`OpSteps`): `maintenance_on` (12 h) → `drain_check` (re-plan; a rolling run's later servers are
+- **Without `move_stateless`** (the default) Lattice never moves stacks: any active stack or managed
+  database left on an affected worker is a blocker, and the run is refused (`409`,
+  `data.refusals` per server) until the operator moves them (change the stack's worker and deploy).
+- **`move_stateless`** (opt-in, APL-931 follow-up). Plan with `?move_stateless=true` or a JSON body
+  `{"move_stateless": true}` (single-server plan routes; the rolling plan takes it in its body
+  next to `server_ids`), and run with `"move_stateless": true` in the run body. The plan response
+  carries top-level `move_stateless` and each plan `move_stateless`; every stack gets `will_move`
+  (bool) and, when true, `move_target` (`{worker_id, worker_name, server_id, free_memory_mb}`);
+  every entry of `targets` carries `free_memory_mb` (latest worker metrics, omitted when the worker
+  reported none). **Target rule** (`ChooseMoveTarget`): among the stack's `targets` (connected,
+  active, on another server, meeting its placement constraints) and never one `in_rolling_set`, the
+  most `free_memory_mb`; no metrics ranks last; a tie goes to the lowest `worker_id`
+  (deterministic). A stack moves only if `movable`: its compose has **no named volumes and no bind
+  or volume mounts** (labels can't override this), none of its containers' records mount volumes,
+  it has no stack volumes, it is not stopped on purpose (moving would start it), and it has a
+  target. Anything else (and every managed database) is still a blocker: `"stack <name> is on
+  worker <worker> and can't be moved automatically (<reasons>): move it by hand first"`, and the run
+  answers `409` exactly as without the flag (`data.refusals`, plus `data.move_stateless`).
+  - **At run time** the run starts with step `move_stacks` (`RunSteps(kind, true)`), **before
+    `maintenance_on` and any host command**: it re-plans with the flag, refuses on any blocker, then
+    for each `will_move` stack in plan order (`PlannedMoves`): set `stacks.worker_id` to the target,
+    deploy through the normal deploy path (`DeployHandler.DeployStack`, the code behind
+    `POST /admin/stacks/{id}/deploy`; initiator `server <kind> run <op id> (move_stateless)`), wait
+    for the deployment to be `deployed` (**10 min**, `ServerOps.MoveTimeout`), then send the runner's
+    `remove` (stop + remove) for each of the stack's containers to the source worker. Each stack is
+    a `steps` entry `{step: "move_stack", status: started|ok|failed, detail: {stack_id, stack,
+    from_worker_id, to_worker_id, ...}}` and an event `server.patch.move.started` /
+    `.succeeded` / `.failed` (same fields plus `operation_id`, `plan_id`, `kind`, `server_id`;
+    failed adds `stage`, `error`, `deployment_id`, `worker_reverted`). The later `drain_check`
+    re-plans **without** the flag, so anything left (or added since) blocks.
+  - **A failed move** stops the moves and ends the run `failed_blocked` (P2) with **no host command
+    sent and maintenance never turned on** (`report.maintenance_left_on: false`). Stacks already
+    moved stay moved and are never moved back: `report.moved_stacks` lists them
+    (`[{stack_id, name, from_worker_id, to_worker_id, to_worker_name, deployment_id, status:
+    "moved"}]`) and `report.move_failed` the failure (`stage`: `precheck` (source or target not
+    connected; nothing touched), `set_worker`, `deploy`, `wait_deployed` or `remove_old`; `error`;
+    `worker_reverted`). Only a deploy that was refused or ended `failed`/`rolled_back` sets the
+    stack's `worker_id` back to the source (its old containers still run there; nothing is
+    redeployed); a deployment still in flight at the timeout is left on the target.
+  - While a stack moves, and for 30 minutes after, the source worker's `container_status` and
+    `container_sync` reports about that stack are ignored (`StackMovedAwayFrom`): the old and new
+    containers share names, and the old one's removal must not mark the new one stopped.
+- **Run** (`POST /admin/servers/{id}/patch {plan_id, confirm_name, ack_unmanaged_vms?,
+  move_stateless?}`, same for `/rearm`; rolling `POST /admin/servers/patch {rolling_id,
+  confirm_names[], ack_unmanaged_vms?, move_stateless?}`): `move_stateless` is stored on the
+  operation (`server_operations.move_stateless`, in the operation JSON) so a rolling run's queued
+  servers move theirs too. It re-plans fresh and refuses on any blocker, a missing ack, a wrong
+  server name, or **another patch or rearm running or queued anywhere** (one at a time across the
+  fleet), or an agent update or image build on one of its servers. `StartServerOperations` claims
+  the first server and queues a rolling run's others in one statement, storing `ack_unmanaged_vms`
+  and `move_stateless` on each. A plan that expired or was already used answers `409`, `error_code 4113`, `data
+  {code: "plan_expired", reason: "expired" | "used", plan_id, operation_id, server_id, status,
+  expires_at}` on all three run routes (also when it expires between the check and the claim).
+  Steps (`OpSteps`, after `move_stacks` with the flag): `maintenance_on` (12 h) → `drain_check` (re-plan; a rolling run's later servers are
   checked when their turn comes) → `vm_shutdown` (graceful `vm_stop` of running managed VMs) →
   `updates_install` (the planned ids) or `licence_rearm` → `host_reboot` (`allow_running_vms`
   never set; wait for the agent to drop) → `host_return` (agent reconnects, **30 min**) → `vm_start`
   (the VMs it stopped; their workers reconnect, 20 min) → `verify` (asks for a fresh `host_updates`;
   patch: reports `still_pending`; rearm: the licence expiry must be later than before) →
   `maintenance_off`. `nothing_to_install` skips the reboot.
-- **Failure** (`FailureOutcome`): a drain refusal ends `failed_blocked` and turns maintenance off;
+- **Failure** (`FailureOutcome`): a failed `move_stacks` ends `failed_blocked` (P2) with maintenance
+  untouched (never turned on); a drain refusal ends `failed_blocked` and turns maintenance off;
   failures up to `host_reboot` end `failed` and restart the VMs it stopped, leaving maintenance on;
   the agent not reconnecting ends `failed_host_unreachable` (**P1**) and the workers not returning
   `failed_vms_not_back` (P1), both leaving maintenance **on** (never turned off silently); a rearm
@@ -1069,6 +1115,7 @@ host safety.
 | 400 | 4110 | `ref_required` | — |
 | 403 | 4111 | `image_not_allowed` | `allowed_images` |
 | 400 | 4112 | `image_not_found` | `server_id` (null for `"auto"`), `image`, `available_images` (people too) |
+| 409 | 4113 | `plan_expired` | server patch/rearm run routes (people only): `reason` (`expired` \| `used`), `plan_id`, `operation_id`, `server_id`, `status`, `expires_at` |
 
 | Env var | Default | |
 |---|---|---|
@@ -1809,9 +1856,9 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` — session editor (`RequireSessionEditor`) |
 | DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` — session editor |
 | PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` — session editor |
-| POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin |
-| POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?}`; 409 `data.refusals` |
-| POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?}` — session admin |
+| POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin; `?move_stateless=true` or body `{move_stateless}` |
+| POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?, move_stateless?}`; 409 `data.refusals`; 409 `4113 plan_expired` |
+| POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids, move_stateless?}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?, move_stateless?}` — session admin; 409 `4113 plan_expired` |
 | GET | `/servers/operations`, `/servers/operations/{op_id}` | `HandleListServerOperations` (`?server_id`, `?status=a,b`, `?kind=a,b`) / `HandleGetServerOperation` |
 | POST | `/servers/{id}/agent/update` | `TrackedOps.HandleAgentUpdate` — session admin `{version?, allow_downgrade?}` → the `agent_update` operation; 409 `data.reason` |
 | POST | `/servers/{id}/images/build` | `TrackedOps.HandleImageBuild` — session admin `{image, runner_ref?}` → the `image_build` operation; 409 `data.reason` |
@@ -2347,6 +2394,9 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-929: agent guard against real tables (kill switch, quota, rate limit, host share, circuit)
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run TestAgentGuardWithDB -v ./routers/
+# APL-931: server operations, move_stateless runs (fake host and mover), 4113 plan_expired
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run 'TestServerOperationsWithDB|TestPatchRun|TestRunRoutes' -v ./routers/
 docker rm -f lattice-it-db
 ```
 
