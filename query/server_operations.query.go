@@ -28,22 +28,25 @@ type ServerOperation struct {
 	Error           *string         `json:"error"`
 	JobID           *string         `json:"job_id"`
 	AckUnmanagedVMs bool            `json:"ack_unmanaged_vms"`
-	CreatedByUserID *int            `json:"created_by_user_id"`
-	ExpiresAt       time.Time       `json:"expires_at"`
-	StartedAt       *time.Time      `json:"started_at"`
-	FinishedAt      *time.Time      `json:"finished_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	CreatedAt       time.Time       `json:"created_at"`
+	// MoveStateless: the run moves stateless stacks off the server's
+	// workers before maintenance (migration 036).
+	MoveStateless   bool       `json:"move_stateless"`
+	CreatedByUserID *int       `json:"created_by_user_id"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	StartedAt       *time.Time `json:"started_at"`
+	FinishedAt      *time.Time `json:"finished_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 const opColumns = `id, plan_id, kind, server_id, rolling_id, rolling_index, status, step, steps, plan, report, error, job_id,
-	ack_unmanaged_vms, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
+	ack_unmanaged_vms, move_stateless, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
 
 func scanOp(row scanner) (*ServerOperation, error) {
 	var o ServerOperation
 	var steps, plan, report []byte
 	err := row.Scan(&o.ID, &o.PlanID, &o.Kind, &o.ServerID, &o.RollingID, &o.RollingIndex, &o.Status, &o.Step, &steps,
-		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
+		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.MoveStateless, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
 		&o.FinishedAt, &o.UpdatedAt, &o.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -118,11 +121,11 @@ func InsertServerOperation(engine db.Queryable, o ServerOperation) (int, error) 
 // ClaimServerOperation moves a planned operation to running, only if no
 // other operation is running or queued anywhere (two servers are never down
 // together) and the plan has not expired. It reports whether it claimed it.
-func ClaimServerOperation(engine db.Queryable, id int, ack bool, now time.Time) (bool, error) {
+func ClaimServerOperation(engine db.Queryable, id int, ack, move bool, now time.Time) (bool, error) {
 	res, err := engine.Exec(`UPDATE server_operations o
 		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')) r
-		SET o.status = 'running', o.started_at = ?, o.ack_unmanaged_vms = ?
-		WHERE o.id = ? AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, now, ack, id, now)
+		SET o.status = 'running', o.started_at = ?, o.ack_unmanaged_vms = ?, o.move_stateless = ?
+		WHERE o.id = ? AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, now, ack, move, id, now)
 	if err != nil {
 		return false, err
 	}
@@ -146,18 +149,18 @@ func PromoteQueuedOperation(engine db.Queryable, id int, now time.Time) (bool, e
 
 // QueueServerOperations marks planned operations queued (a rolling run's
 // later servers), refusing when any operation is running or queued.
-func QueueServerOperations(engine db.Queryable, ids []int, ack bool, now time.Time) (bool, error) {
+func QueueServerOperations(engine db.Queryable, ids []int, ack, move bool, now time.Time) (bool, error) {
 	if len(ids) == 0 {
 		return true, nil
 	}
-	args := []any{ack}
+	args := []any{ack, move}
 	for _, id := range ids {
 		args = append(args, id)
 	}
 	args = append(args, now)
 	res, err := engine.Exec(`UPDATE server_operations o
 		JOIN (SELECT COUNT(*) AS n FROM server_operations WHERE status IN ('running','queued')) r
-		SET o.status = 'queued', o.ack_unmanaged_vms = ?
+		SET o.status = 'queued', o.ack_unmanaged_vms = ?, o.move_stateless = ?
 		WHERE o.id IN (?`+strings.Repeat(",?", len(ids)-1)+`) AND o.status = 'planned' AND o.expires_at >= ? AND r.n = 0`, args...)
 	if err != nil {
 		return false, err

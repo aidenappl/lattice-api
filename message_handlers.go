@@ -573,6 +573,13 @@ func handleContainerStatus(ctx context.Context, workerID int, payload map[string
 		return enriched
 	}
 
+	// A patch run moved this stack off the worker (move_stateless): its
+	// report is about the old containers, not the ones now on the target.
+	if routers.StackMovedAwayFrom(workerID, c.StackID) {
+		logger.DebugCtx(ctx, "container", "status ignored: the stack moved off this worker", logger.F{"container_name": containerName, "worker_id": workerID, "stack_id": c.StackID})
+		return enriched
+	}
+
 	// Enrich with container_id and the resolved container state for the frontend
 	enriched["container_id"] = c.ID
 	enriched["container_state"] = dbStatus
@@ -727,7 +734,7 @@ func handleContainerHealthStatus(ctx context.Context, payload map[string]any) {
 // handleContainerSync reconciles live Docker state sent every heartbeat.
 // It only writes to DB if the state differs from what is stored. recovered
 // reports a container stored missing that the worker lists again (APL-963).
-func handleContainerSync(payload map[string]any) (recovered bool) {
+func handleContainerSync(workerID int, payload map[string]any) (recovered bool) {
 	containerName, _ := payload["container_name"].(string)
 	latticeStatus, _ := payload["status"].(string)
 	if containerName == "" || latticeStatus == "" {
@@ -750,6 +757,11 @@ func handleContainerSync(payload map[string]any) (recovered bool) {
 			// Container not managed by Lattice — ignore
 			return false
 		}
+	}
+
+	// The old copy of a stack a patch run moved off this worker.
+	if routers.StackMovedAwayFrom(workerID, c.StackID) {
+		return false
 	}
 
 	req := query.UpdateContainerRequest{}

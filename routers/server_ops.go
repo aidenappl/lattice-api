@@ -42,6 +42,9 @@ const (
 
 // Steps.
 const (
+	// STEP_MOVE_STACKS runs first, only with move_stateless: before
+	// maintenance and any host change.
+	STEP_MOVE_STACKS     = "move_stacks"
 	STEP_MAINTENANCE_ON  = "maintenance_on"
 	STEP_DRAIN_CHECK     = "drain_check"
 	STEP_VM_SHUTDOWN     = "vm_shutdown"
@@ -64,6 +67,15 @@ func OpSteps(kind string) []string {
 		STEP_HOST_RETURN, STEP_VM_START, STEP_VERIFY, STEP_MAINTENANCE_OFF}
 }
 
+// RunSteps is a run's step sequence: OpSteps, after move_stacks when the
+// run moves stateless stacks.
+func RunSteps(kind string, moveStateless bool) []string {
+	if !moveStateless {
+		return OpSteps(kind)
+	}
+	return append([]string{STEP_MOVE_STACKS}, OpSteps(kind)...)
+}
+
 // OpOutcome is how a failed step ends the run.
 type OpOutcome struct {
 	Status string
@@ -81,6 +93,10 @@ type OpOutcome struct {
 // back, maintenance stays on and the event is P1.
 func FailureOutcome(step string) OpOutcome {
 	switch step {
+	case STEP_MOVE_STACKS:
+		// Nothing on the host was touched and maintenance is not on yet; the
+		// stacks already moved stay moved (P2: a person checks them).
+		return OpOutcome{Status: OPS_BLOCKED, Priority: "P2"}
 	case STEP_MAINTENANCE_ON:
 		return OpOutcome{Status: OPS_FAILED, Priority: "P3"}
 	case STEP_DRAIN_CHECK:
@@ -106,6 +122,15 @@ type ServerOps struct {
 	WorkerHub *socket.WorkerHub
 	VMs       *VMService
 	Now       func() time.Time
+	// Deploy is the deploy path a move_stateless run moves stacks with.
+	Deploy *DeployHandler
+	// Mover overrides the live stack mover (tests).
+	Mover StackMover
+	// plan overrides PlanFor (tests).
+	plan func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error)
+	// hostSend and hostConnected override the host hub (tests).
+	hostSend      func(serverID int, v any) error
+	hostConnected func(serverID int) bool
 
 	// Timeouts (zero = defaults).
 	PlanTTL           time.Duration
@@ -116,6 +141,7 @@ type ServerOps struct {
 	HostReturnTimeout time.Duration
 	VMReturnTimeout   time.Duration
 	VerifyTimeout     time.Duration
+	MoveTimeout       time.Duration // per stack: deploy on the target (10 min)
 	Poll              time.Duration
 
 	mu   sync.Mutex
@@ -127,6 +153,27 @@ func (s *ServerOps) now() time.Time {
 		return s.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (s *ServerOps) sendHost(serverID int, v any) error {
+	if s.hostSend != nil {
+		return s.hostSend(serverID, v)
+	}
+	return s.HostHub.SendJSONToHost(serverID, v)
+}
+
+func (s *ServerOps) hostUp(serverID int) bool {
+	if s.hostConnected != nil {
+		return s.hostConnected(serverID)
+	}
+	return s.HostHub != nil && s.HostHub.IsConnected(serverID)
+}
+
+func (s *ServerOps) mover() StackMover {
+	if s.Mover != nil {
+		return s.Mover
+	}
+	return liveMover{deploy: s.Deploy, hub: s.WorkerHub}
 }
 
 func dur(d, def time.Duration) time.Duration {
@@ -141,9 +188,9 @@ func dur(d, def time.Duration) time.Duration {
 func labelsMap(raw *string) map[string]string { return parseWorkerLabels(raw) }
 
 // planInput gathers what BuildServerOpPlan reads for one server.
-func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]bool) (ServerOpPlanInput, error) {
-	in := ServerOpPlanInput{Kind: kind, Server: *srv, Connected: s.HostHub != nil && s.HostHub.IsConnected(srv.ID),
-		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, RollingSet: rolling}
+func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlanInput, error) {
+	in := ServerOpPlanInput{Kind: kind, Server: *srv, Connected: s.hostUp(srv.ID), MoveStateless: move,
+		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, RollingSet: rolling, MoveBlockers: map[int][]string{}}
 	updates, err := query.ListServerUpdates(db.DB, srv.ID)
 	if err != nil {
 		return in, err
@@ -172,9 +219,18 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 	if err != nil {
 		return in, err
 	}
+	free := map[int]*float64{}
+	if metrics, err := query.GetLatestMetricsForAllWorkers(db.DB); err == nil {
+		for _, m := range metrics {
+			free[m.WorkerID] = m.MemoryFreeMB
+		}
+	} else {
+		// Without metrics every target ties and the lowest worker id wins.
+		logger.Warn("server", "plan: worker metrics unavailable", logger.F{"error": err})
+	}
 	for _, w := range rows {
 		in.Workers = append(in.Workers, PlanInputWorker{ID: w.ID, Name: w.Name, ServerID: w.ServerID, Active: w.Active,
-			Connected: s.WorkerHub != nil && s.WorkerHub.IsConnected(w.ID), Labels: labelsMap(w.Labels)})
+			Connected: s.WorkerHub != nil && s.WorkerHub.IsConnected(w.ID), Labels: labelsMap(w.Labels), FreeMemoryMB: free[w.ID]})
 		if w.ServerID != nil && *w.ServerID == srv.ID {
 			in.BoundWorkers = append(in.BoundWorkers, w.ID)
 		}
@@ -194,6 +250,13 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 		}
 		if stacks != nil {
 			in.Stacks[id] = *stacks
+			for _, st := range *stacks {
+				reasons, err := stackRecordMoveBlockers(st.ID)
+				if err != nil {
+					return in, err
+				}
+				in.MoveBlockers[st.ID] = reasons
+			}
 		}
 		if in.Databases[id], err = query.ActiveDatabasesOnWorker(db.DB, id); err != nil {
 			return in, err
@@ -202,9 +265,42 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 	return in, nil
 }
 
-// PlanFor builds a fresh plan for a server.
-func (s *ServerOps) PlanFor(kind string, srv *structs.Server, rolling map[int]bool) (ServerOpPlan, error) {
-	in, err := s.planInput(kind, srv, rolling)
+// stackRecordMoveBlockers is why a stack's records (not its compose) keep
+// it from moving: container volume mounts, stack volumes, an operator stop.
+func stackRecordMoveBlockers(stackID int) ([]string, error) {
+	var out []string
+	containers, err := query.ListContainersByStack(db.DB, stackID)
+	if err != nil {
+		return nil, err
+	}
+	if containers != nil {
+		for _, c := range *containers {
+			if c.Volumes != nil {
+				v := strings.TrimSpace(*c.Volumes)
+				if v != "" && v != "[]" && v != "null" && v != "{}" {
+					out = append(out, "container "+c.Name+" mounts volumes")
+				}
+			}
+		}
+	}
+	if vols, err := query.ListVolumesByStack(db.DB, stackID); err != nil {
+		return nil, err
+	} else if vols != nil && len(*vols) > 0 {
+		out = append(out, "stack volumes")
+	}
+	// An error reads as not stopped (the column may be missing).
+	if stopped, err := query.IsStackStopped(db.DB, stackID); err == nil && stopped {
+		out = append(out, "stopped on purpose: moving it would start it")
+	}
+	return out, nil
+}
+
+// PlanFor builds a fresh plan for a server. move plans a move_stateless run.
+func (s *ServerOps) PlanFor(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+	if s.plan != nil {
+		return s.plan(kind, srv, rolling, move)
+	}
+	in, err := s.planInput(kind, srv, rolling, move)
 	if err != nil {
 		return ServerOpPlan{}, err
 	}
@@ -212,7 +308,7 @@ func (s *ServerOps) PlanFor(kind string, srv *structs.Server, rolling map[int]bo
 }
 
 // CreatePlans stores a plan per server (a rolling run when more than one).
-func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *int) ([]query.ServerOperation, []ServerOpPlan, error) {
+func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *int, move bool) ([]query.ServerOperation, []ServerOpPlan, error) {
 	ids := map[int]bool{}
 	for _, srv := range servers {
 		ids[srv.ID] = true
@@ -231,7 +327,7 @@ func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *
 				others[id] = true
 			}
 		}
-		p, err := s.PlanFor(kind, srv, others)
+		p, err := s.PlanFor(kind, srv, others, move)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -316,7 +412,7 @@ func (s *ServerOps) job(ctx context.Context, serverID int, msgType string, paylo
 	if err := json.Unmarshal(b, &m); err != nil {
 		return socket.HostJobStatus{}, err
 	}
-	if err := s.HostHub.SendJSONToHost(serverID, socket.NewCommand(ctx, msgType, m)); err != nil {
+	if err := s.sendHost(serverID, socket.NewCommand(ctx, msgType, m)); err != nil {
 		return socket.HostJobStatus{}, err
 	}
 	select {
@@ -391,9 +487,9 @@ func (s *ServerOps) record(ctx context.Context, r *opRun, step, status string, d
 
 // Start claims a fresh plan and runs it (and, for a rolling run, queues the
 // rest). Callers have re-planned and checked RunRefusal.
-func (s *ServerOps) Start(ctx context.Context, ops []query.ServerOperation, ack bool) error {
+func (s *ServerOps) Start(ctx context.Context, ops []query.ServerOperation, ack, move bool) error {
 	now := s.now()
-	ok, err := query.ClaimServerOperation(db.DB, ops[0].ID, ack, now)
+	ok, err := query.ClaimServerOperation(db.DB, ops[0].ID, ack, move, now)
 	if err != nil {
 		return err
 	}
@@ -405,7 +501,7 @@ func (s *ServerOps) Start(ctx context.Context, ops []query.ServerOperation, ack 
 		for _, o := range ops[1:] {
 			ids = append(ids, o.ID)
 		}
-		queued, err := query.QueueServerOperations(db.DB, ids, ack, now)
+		queued, err := query.QueueServerOperations(db.DB, ids, ack, move, now)
 		if err != nil || !queued {
 			msg := "could not queue the rolling run's other servers"
 			fail := OPS_CANCELLED
@@ -440,7 +536,7 @@ func (s *ServerOps) run(ctx context.Context, id int) {
 		s.finish(ctx, r, STEP_MAINTENANCE_ON, err)
 		return
 	}
-	for _, step := range OpSteps(op.Kind) {
+	for _, step := range RunSteps(op.Kind, op.MoveStateless) {
 		if r.noBoot && (step == STEP_HOST_REBOOT || step == STEP_HOST_RETURN) {
 			s.record(ctx, r, step, "skipped", map[string]any{"reason": "nothing was installed"})
 			continue
@@ -468,6 +564,9 @@ func (s *ServerOps) setMaintenance(serverID int, on bool) error {
 func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[string]any, error) {
 	sid := r.op.ServerID
 	switch step {
+	case STEP_MOVE_STACKS:
+		return s.moveStacks(ctx, r)
+
 	case STEP_MAINTENANCE_ON:
 		return nil, s.setMaintenance(sid, true)
 
@@ -484,7 +583,9 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 				}
 			}
 		}
-		fresh, err := s.PlanFor(r.op.Kind, r.server, others)
+		// Strict: anything still on the workers now (a stack the move step
+		// left, or one added since) blocks.
+		fresh, err := s.PlanFor(r.op.Kind, r.server, others, false)
 		if err != nil {
 			return nil, err
 		}
@@ -563,14 +664,14 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 			return nil, fmt.Errorf("host_reboot refused: %s", j.Error)
 		}
 		// The restart is scheduled: see the agent go away.
-		err = s.waitFor(ctx, dur(s.RebootDownTimeout, 15*time.Minute), func() (bool, error) { return !s.HostHub.IsConnected(sid), nil })
+		err = s.waitFor(ctx, dur(s.RebootDownTimeout, 15*time.Minute), func() (bool, error) { return !s.hostUp(sid), nil })
 		if errors.Is(err, errTimeout) {
 			return nil, errors.New("the host did not go down after host_reboot was scheduled")
 		}
 		return nil, err
 
 	case STEP_HOST_RETURN:
-		err := s.waitFor(ctx, dur(s.HostReturnTimeout, 30*time.Minute), func() (bool, error) { return s.HostHub.IsConnected(sid), nil })
+		err := s.waitFor(ctx, dur(s.HostReturnTimeout, 30*time.Minute), func() (bool, error) { return s.hostUp(sid), nil })
 		if errors.Is(err, errTimeout) {
 			return nil, errors.New("the host agent did not reconnect in time")
 		}
@@ -614,6 +715,81 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 	return nil, fmt.Errorf("unknown step %s", step)
 }
 
+// moveStacks is the move_stacks step: re-plan with move_stateless, refuse
+// on any blocker (a stack it can't move, a managed database), then move each
+// will_move stack. A failed move ends the run failed_blocked before anything
+// touches the host.
+func (s *ServerOps) moveStacks(ctx context.Context, r *opRun) (map[string]any, error) {
+	others := map[int]bool{}
+	if r.op.RollingID != nil {
+		rolling, err := query.ListRollingOperations(db.DB, *r.op.RollingID)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range rolling {
+			if o.ServerID != r.op.ServerID {
+				others[o.ServerID] = true
+			}
+		}
+	}
+	fresh, err := s.PlanFor(r.op.Kind, r.server, others, true)
+	if err != nil {
+		return nil, err
+	}
+	if msg := RunRefusal(fresh, r.op.AckUnmanagedVMs); msg != "" {
+		return nil, errors.New(msg)
+	}
+	moves := PlannedMoves(fresh)
+	emit := func(status string, m StackMove, detail map[string]any) {
+		f := logger.F{"operation_id": r.op.ID, "plan_id": r.op.PlanID, "kind": r.op.Kind, "server_id": r.op.ServerID,
+			"stack_id": m.StackID, "stack": m.Name, "from_worker_id": m.FromWorker, "to_worker_id": m.ToWorker, "status": status}
+		stepDetail := map[string]any{"stack_id": m.StackID, "stack": m.Name, "from_worker_id": m.FromWorker, "to_worker_id": m.ToWorker}
+		for k, v := range detail {
+			f[k] = v
+			stepDetail[k] = v
+		}
+		stepStatus := map[string]string{"started": "started", "succeeded": "ok", "failed": "failed"}[status]
+		if err := query.AppendServerOperationStep(db.DB, r.op.ID, query.OpStep{Step: "move_stack", Status: stepStatus, Detail: stepDetail, At: s.now()}); err != nil {
+			logger.WarnCtx(ctx, "server", "could not record operation step", logger.F{"operation_id": r.op.ID, "error": err})
+		}
+		level := logger.LevelInfo
+		if status == "failed" {
+			level = logger.LevelWarn
+		}
+		logger.EventCtx(ctx, level, "server.patch.move."+status, "server", "stack move "+status, f)
+	}
+	initiator := fmt.Sprintf("server %s run %d (move_stateless)", r.op.Kind, r.op.ID)
+	results, err := RunStackMoves(ctx, moves, s.mover(), r.op.CreatedByUserID, initiator,
+		dur(s.MoveTimeout, 10*time.Minute), dur(s.Poll, 5*time.Second), emit)
+	var moved []MoveResult
+	for _, res := range results {
+		if res.Status == "moved" {
+			moved = append(moved, res)
+		} else {
+			r.report["move_failed"] = res
+		}
+	}
+	if moved == nil {
+		moved = []MoveResult{}
+	}
+	r.report["moved_stacks"] = moved
+	return map[string]any{"planned": len(moves), "moved": len(moved)}, err
+}
+
+// PlannedMoves lists a plan's will_move stacks in worker, then stack order.
+func PlannedMoves(p ServerOpPlan) []StackMove {
+	out := []StackMove{}
+	for _, w := range p.Workers {
+		for _, st := range w.Stacks {
+			if st.WillMove && st.MoveTarget != nil {
+				out = append(out, StackMove{StackID: st.StackID, Name: st.Name, FromWorker: st.WorkerID,
+					ToWorker: st.MoveTarget.WorkerID, ToName: st.MoveTarget.WorkerName})
+			}
+		}
+	}
+	return out
+}
+
 // installResult reads updates_install's detail.
 func (s *ServerOps) installResult(r *opRun, j socket.HostJobStatus, err error) (map[string]any, error) {
 	if err != nil {
@@ -641,7 +817,7 @@ func (s *ServerOps) verify(ctx context.Context, r *opRun) (map[string]any, error
 		return nil, nil
 	}
 	asked := s.now()
-	if err := s.HostHub.SendJSONToHost(sid, socket.NewCommand(ctx, socket.MsgHostRefresh, map[string]any{"what": "updates"})); err != nil {
+	if err := s.sendHost(sid, socket.NewCommand(ctx, socket.MsgHostRefresh, map[string]any{"what": "updates"})); err != nil {
 		return nil, err
 	}
 	var st *structs.ServerUpdateStatus
@@ -714,7 +890,7 @@ func (s *ServerOps) finish(ctx context.Context, r *opRun, failedStep string, cau
 		status = out.Status
 		m := cause.Error()
 		msg = &m
-		if out.RestartVMs && len(r.stopped) > 0 && s.HostHub.IsConnected(r.op.ServerID) {
+		if out.RestartVMs && len(r.stopped) > 0 && s.hostUp(r.op.ServerID) {
 			for _, id := range r.stopped {
 				if vm, err := query.GetVM(db.DB, id); err == nil && vm.Status == structs.VM_STOPPED {
 					if err := s.VMs.Start(ctx, VMActor{UserID: r.op.CreatedByUserID}, vm); err != nil {
@@ -729,7 +905,8 @@ func (s *ServerOps) finish(ctx context.Context, r *opRun, failedStep string, cau
 				logger.WarnCtx(ctx, "server", "could not end maintenance", logger.F{"server_id": r.op.ServerID, "error": err})
 			}
 		}
-		r.report["maintenance_left_on"] = !out.MaintenanceOff
+		// A run blocked in move_stacks never turned maintenance on.
+		r.report["maintenance_left_on"] = !out.MaintenanceOff && failedStep != STEP_MOVE_STACKS
 	}
 	r.report["status"] = status
 	b, _ := json.Marshal(r.report) // map of plain values always marshals

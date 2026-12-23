@@ -212,7 +212,10 @@ func initApp() *appContext {
 	vmService.Run(context.Background())
 	// APL-931: patch and rearm runs. A restart interrupts any that were
 	// running (maintenance stays on, P1 event).
-	serverHandler.Ops = &routers.ServerOps{HostHub: hostHub, WorkerHub: workerHub, VMs: vmService}
+	// move_stateless runs deploy moved stacks through the same handler the
+	// deploy route uses.
+	deployHandler := &routers.DeployHandler{WorkerHub: workerHub, AdminHub: adminHub}
+	serverHandler.Ops = &routers.ServerOps{HostHub: hostHub, WorkerHub: workerHub, VMs: vmService, Deploy: deployHandler}
 	serverHandler.Ops.Recover(context.Background())
 	hostHandler := socket.NewHostHandler(hostHub)
 	hostHandler.AuthFunc = middleware.HostTokenAuth
@@ -229,10 +232,7 @@ func initApp() *appContext {
 		workerHandler: workerHandler,
 		adminHandler:  adminHandler,
 
-		deployHandler: &routers.DeployHandler{
-			WorkerHub: workerHub,
-			AdminHub:  adminHub,
-		},
+		deployHandler:          deployHandler,
 		containerActionHandler: containerActionHandler,
 		workerActionHandler: &routers.WorkerActionHandler{
 			WorkerHub: workerHub,

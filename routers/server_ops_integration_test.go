@@ -34,19 +34,19 @@ func TestServerOperationsWithDB(t *testing.T) {
 	c := ins(3, 0, now.Add(time.Hour), nil)
 	expired := ins(4, 0, now.Add(-time.Minute), nil)
 
-	if ok, err := query.ClaimServerOperation(db.DB, expired, false, now); err != nil || ok {
+	if ok, err := query.ClaimServerOperation(db.DB, expired, false, false, now); err != nil || ok {
 		t.Fatalf("an expired plan is not claimed: %v %v", ok, err)
 	}
-	if ok, err := query.ClaimServerOperation(db.DB, a, true, now); err != nil || !ok {
+	if ok, err := query.ClaimServerOperation(db.DB, a, true, true, now); err != nil || !ok {
 		t.Fatalf("claim a: %v %v", ok, err)
 	}
-	if ok, err := query.QueueServerOperations(db.DB, []int{b}, true, now); err != nil || ok {
+	if ok, err := query.QueueServerOperations(db.DB, []int{b}, true, true, now); err != nil || ok {
 		t.Fatalf("queueing refuses while something runs: %v %v", ok, err)
 	}
-	if ok, err := query.ClaimServerOperation(db.DB, c, false, now); err != nil || ok {
+	if ok, err := query.ClaimServerOperation(db.DB, c, false, false, now); err != nil || ok {
 		t.Fatalf("a second run is refused while one runs: %v %v", ok, err)
 	}
-	if ok, err := query.ClaimServerOperation(db.DB, a, true, now); err != nil || ok {
+	if ok, err := query.ClaimServerOperation(db.DB, a, true, true, now); err != nil || ok {
 		t.Fatal("a plan runs once")
 	}
 
@@ -60,7 +60,7 @@ func TestServerOperationsWithDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	var steps []query.OpStep
-	if err := json.Unmarshal(op.Steps, &steps); err != nil || len(steps) != 2 || steps[1].Step != STEP_DRAIN_CHECK || !op.AckUnmanagedVMs {
+	if err := json.Unmarshal(op.Steps, &steps); err != nil || len(steps) != 2 || steps[1].Step != STEP_DRAIN_CHECK || !op.AckUnmanagedVMs || !op.MoveStateless {
 		t.Fatalf("steps %s (%v), ack %v", op.Steps, err, op.AckUnmanagedVMs)
 	}
 
@@ -94,7 +94,7 @@ func TestServerOperationsWithDB(t *testing.T) {
 	if ops, err := query.ListServerOperations(db.DB, 0, []string{OPS_INTERRUPTED}, 10); err != nil || len(ops) != 1 {
 		t.Fatalf("list: %v %v", ops, err)
 	}
-	if ok, err := query.ClaimServerOperation(db.DB, c, false, now); err != nil || !ok {
+	if ok, err := query.ClaimServerOperation(db.DB, c, false, false, now); err != nil || !ok {
 		t.Fatalf("c can run once nothing else does: %v %v", ok, err)
 	}
 }

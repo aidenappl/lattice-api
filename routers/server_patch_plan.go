@@ -11,9 +11,12 @@ import (
 )
 
 // Server patch / licence rearm planning (APL-931). Pure: BuildServerOpPlan
-// is table-tested. v1 never moves stacks: the plan says where each affected
-// stack could go, and the run is refused while any affected worker still
-// holds a stack or a managed database (the operator moves them first).
+// is table-tested. The plan says where each affected stack could go. By
+// default the run is refused while any affected worker still holds a stack or
+// a managed database (the operator moves them first). With move_stateless the
+// run moves each movable stack to its chosen target (move_target) before
+// maintenance, and only the stacks it can't move (and managed databases)
+// still block.
 
 // Operation kinds.
 const (
@@ -38,6 +41,8 @@ type PlanTarget struct {
 	ServerID   *int   `json:"server_id"`
 	// InRollingSet: the target's server is also in this rolling run.
 	InRollingSet bool `json:"in_rolling_set,omitempty"`
+	// FreeMemoryMB is the worker's last reported free memory (nil: none).
+	FreeMemoryMB *float64 `json:"free_memory_mb,omitempty"`
 }
 
 // PlanStack is an active stack on an affected worker.
@@ -51,6 +56,10 @@ type PlanStack struct {
 	// OnlyTargetsInRollingSet: every target sits on another server of the
 	// same rolling run, so moving it there would put it down twice.
 	OnlyTargetsInRollingSet bool `json:"only_targets_in_rolling_set,omitempty"`
+	// WillMove: the plan asked for move_stateless and the stack is movable,
+	// so the run moves it to MoveTarget before maintenance.
+	WillMove   bool        `json:"will_move"`
+	MoveTarget *PlanTarget `json:"move_target,omitempty"`
 }
 
 // PlanWorker is a worker that goes down with the server.
@@ -94,6 +103,7 @@ type PlanEstimate struct {
 // ServerOpPlan is what a run will do and what blocks it.
 type ServerOpPlan struct {
 	Kind              string              `json:"kind"`
+	MoveStateless     bool                `json:"move_stateless"`
 	ServerID          int                 `json:"server_id"`
 	ServerName        string              `json:"server_name"`
 	Updates           []PlanUpdate        `json:"updates"`
@@ -116,6 +126,8 @@ type PlanInputWorker struct {
 	Active    bool
 	Connected bool
 	Labels    map[string]string
+	// FreeMemoryMB is the latest metrics sample's free memory (nil: none).
+	FreeMemoryMB *float64
 }
 
 // ServerOpPlanInput is everything BuildServerOpPlan reads.
@@ -132,6 +144,11 @@ type ServerOpPlanInput struct {
 	Stacks       map[int][]structs.Stack // active stacks per worker
 	Databases    map[int][]string        // active managed DBs per worker
 	RollingSet   map[int]bool            // other servers in the same rolling run
+	// MoveStateless: plan the moves a move_stateless run makes.
+	MoveStateless bool
+	// MoveBlockers are reasons outside the compose a stack can't move:
+	// container or stack volume records, an operator stop (per stack id).
+	MoveBlockers map[int][]string
 }
 
 // Estimates (seconds). Rough by design: the plan shows them as estimates.
@@ -197,9 +214,37 @@ func placementOK(constraints *string, labels map[string]string) bool {
 	return true
 }
 
+// ChooseMoveTarget picks where a stack moves: among its targets outside the
+// rolling run, the one with the most free memory; a worker that reported
+// none ranks last, and a tie goes to the lowest worker id. Nil when there is
+// none.
+func ChooseMoveTarget(targets []PlanTarget) *PlanTarget {
+	var best *PlanTarget
+	free := func(t *PlanTarget) float64 {
+		if t.FreeMemoryMB == nil {
+			return -1
+		}
+		return *t.FreeMemoryMB
+	}
+	for i := range targets {
+		t := &targets[i]
+		if t.InRollingSet {
+			continue
+		}
+		if best == nil || free(t) > free(best) || (free(t) == free(best) && t.WorkerID < best.WorkerID) {
+			best = t
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	c := *best
+	return &c
+}
+
 // BuildServerOpPlan plans a patch or rearm of one server.
 func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
-	p := ServerOpPlan{Kind: in.Kind, ServerID: in.Server.ID, ServerName: in.Server.Name, Licence: in.Licence,
+	p := ServerOpPlan{Kind: in.Kind, MoveStateless: in.MoveStateless, ServerID: in.Server.ID, ServerName: in.Server.Name, Licence: in.Licence,
 		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{}}
 	block := func(msg string) { p.Blockers = append(p.Blockers, msg) }
 
@@ -304,7 +349,7 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 		}
 		for _, st := range in.Stacks[id] {
 			ps := PlanStack{StackID: st.ID, Name: st.Name, WorkerID: id, Targets: []PlanTarget{}}
-			ps.Reasons = StackMoveBlockers(st.ComposeYAML)
+			ps.Reasons = append(StackMoveBlockers(st.ComposeYAML), in.MoveBlockers[st.ID]...)
 			outside := 0
 			for _, cand := range in.Workers {
 				if affected[cand.ID] || !cand.Active || !cand.Connected || !placementOK(st.PlacementConstraints, cand.Labels) {
@@ -313,7 +358,7 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 				if cand.ServerID != nil && *cand.ServerID == in.Server.ID {
 					continue
 				}
-				t := PlanTarget{WorkerID: cand.ID, WorkerName: cand.Name, ServerID: cand.ServerID}
+				t := PlanTarget{WorkerID: cand.ID, WorkerName: cand.Name, ServerID: cand.ServerID, FreeMemoryMB: cand.FreeMemoryMB}
 				if cand.ServerID != nil && in.RollingSet[*cand.ServerID] {
 					t.InRollingSet = true
 				} else {
@@ -328,8 +373,19 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 				ps.Reasons = append(ps.Reasons, "its only targets are on servers in this rolling run")
 			}
 			ps.Movable = len(ps.Reasons) == 0
+			if ps.Movable && in.MoveStateless {
+				ps.MoveTarget = ChooseMoveTarget(ps.Targets)
+				ps.WillMove = ps.MoveTarget != nil
+			}
 			pw.Stacks = append(pw.Stacks, ps)
-			block("stack " + st.Name + " is on worker " + w.Name + ": move it to a worker on another server first")
+			switch {
+			case ps.WillMove:
+				// The run moves it before maintenance: not a blocker.
+			case in.MoveStateless:
+				block("stack " + st.Name + " is on worker " + w.Name + " and can't be moved automatically (" + strings.Join(ps.Reasons, "; ") + "): move it by hand first")
+			default:
+				block("stack " + st.Name + " is on worker " + w.Name + ": move it to a worker on another server first")
+			}
 		}
 		for _, d := range pw.Databases {
 			block("managed database " + d + " is on worker " + w.Name + ": it goes down with the server; move or stop it first")
