@@ -48,7 +48,7 @@ func startServer(r *mux.Router, closeSockets func()) {
 			"X-Trace-ID",
 			"traceparent",
 		},
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods: corsAllowedMethods,
 		// Readable by lattice-web, which puts it on its own Monitor events so a
 		// browser failure and the API request behind it share one id.
 		ExposedHeaders: []string{"X-Request-ID", "X-Trace-ID"},
@@ -104,3 +104,10 @@ func startServer(r *mux.Router, closeSockets func()) {
 	logger.InfoCtx(context.Background(), "server", "stopped")
 	telemetry.Shutdown(sig.String())
 }
+
+// corsAllowedMethods must cover every method a route uses: a browser sends a
+// preflight for anything but GET/HEAD/POST, and a method missing here gets no
+// Access-Control-Allow-Origin, which lattice-web only sees as a "network
+// error" (PATCH /admin/servers/{id} did, APL-930). TestCORSAllowsEveryRouteMethod
+// checks main.go against this list.
+var corsAllowedMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
