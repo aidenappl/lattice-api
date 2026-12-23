@@ -107,6 +107,7 @@ func (h *DeployHandler) HandleRollbackDeployment(w http.ResponseWriter, r *http.
 	// else (env vars, ports, volumes, health check …) from the live container record.
 	sb := newSpecBuilder(r.Context(), stack.ID, stack.ComposeYAML, mergedEnvVars, true)
 	containerSpecs := make([]map[string]any, 0, len(*prevContainers))
+	sentIDs := make([]int, 0, len(*prevContainers))
 	for _, dc := range *prevContainers {
 		c, err := query.GetContainerByID(db.DB, dc.ContainerID)
 		if err != nil {
@@ -120,6 +121,19 @@ func (h *DeployHandler) HandleRollbackDeployment(w http.ResponseWriter, r *http.
 			return
 		}
 		containerSpecs = append(containerSpecs, spec)
+		sentIDs = append(sentIDs, c.ID)
+	}
+
+	// The previous deployment may have been targeted (a subset), containers may
+	// have been added since, or some were skipped above. Any spec that doesn't
+	// name every current stack container must go out targeted, or the runner
+	// removes the rest of the stack as stale (APL-965). If the stack can't be
+	// read, err on the side of targeted: leftover containers beat deleted ones.
+	targeted := true
+	if stackContainers, lErr := query.ListContainersByStack(db.DB, stack.ID); lErr == nil && stackContainers != nil {
+		targeted = !coversStack(sentIDs, *stackContainers)
+	} else if lErr != nil {
+		logger.WarnCtx(r.Context(), "deploy", "rollback: could not list stack containers; sending targeted", logger.F{"stack_id": stack.ID, "error": lErr})
 	}
 
 	if len(containerSpecs) == 0 {
@@ -175,6 +189,8 @@ func (h *DeployHandler) HandleRollbackDeployment(w http.ResponseWriter, r *http.
 		"strategy":      stack.DeploymentStrategy,
 		"containers":    containerSpecs,
 		"rollback":      true,
+		"targeted":      targeted,
+		"prune_stale":   !targeted, // whole stack: the runner may remove containers the spec drops (APL-965)
 		"rollback_of":   targetID,
 		"attempt":       1,
 		"max_retries":   deployMaxRetryCount,

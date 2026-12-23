@@ -250,6 +250,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 		"stack_name":    stack.Name,
 		"strategy":      stack.DeploymentStrategy,
 		"targeted":      targeted,
+		"prune_stale":   !targeted, // whole stack: the runner may remove containers the spec drops (APL-965)
 		"containers":    containerSpecs,
 		"attempt":       1,
 		"max_retries":   deployMaxRetryCount,
