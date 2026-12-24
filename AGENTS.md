@@ -83,7 +83,7 @@ rows in this database.
 - **Router:** `github.com/gorilla/mux` v1.8.1 — subrouters for `/auth` and `/admin`.
 - **WebSocket:** `github.com/gorilla/websocket` v1.5.3 — both the worker hub and the admin hub.
 - **SQL builder:** `github.com/Masterminds/squirrel` v1.5.4, imported as `sq`. **No ORM.**
-- **DB driver:** `github.com/go-sql-driver/mysql` v1.9.3 (MariaDB/MySQL). `database/sql` only.
+- **DB driver:** `github.com/go-sql-driver/mysql` v1.9.3 (MariaDB/MySQL). `database/sql` only. `github.com/lib/pq` is linked only by `dbquery/`, to read managed Postgres instances.
 - **JWT:** `github.com/golang-jwt/jwt/v5` v5.3.1 — local auth tokens, HS512.
 - **CORS:** `github.com/rs/cors` v1.11.1 (never `gorilla/handlers`).
 - **IDs:** `github.com/google/uuid` v1.6.0 — request IDs.
@@ -158,6 +158,7 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `bootstrap/admin.go` | First-run: creates the local admin user from `LATTICE_ADMIN_EMAIL`/`_PASSWORD` if no users exist. |
 | `tools/` | `password.tool.go` (bcrypt cost 12), `token.tool.go` (opaque token gen + SHA-256 hash-at-rest), `validate.go` (name/email/password/YAML-size validators; `ValidateExternalURL` SSRF guard — HTTPS-only, blocks private/reserved/CGNAT IPs, **fails closed** on DNS failure; `NewSafeHTTPClient` pins the dialer to public IPs at connect time to defeat DNS-rebinding). Outbound clients for user/admin-configured URLs (webhooks, registry) use `NewSafeHTTPClient`. |
 | `install/runner.sh` | Embedded (`//go:embed`) worker install script served at `GET /install/runner` — and the script `upgrade_runner` runs on every worker (the runner verifies it against `expected_hash`, which `HandleWorkerActions` computes live from these bytes, so editing it needs no hash update). It writes the runner's systemd unit in two places (upgrade path + fresh install); both depend on Docker via `Wants=` + `After=` + `PartOf=docker.service`, **never `Requires=`** — one failed Docker start job leaves a `Requires=` unit "Dependency failed" and never retried, which stranded trailblaze-prod-worker-1 offline for three days in Sep 2026. The upgrade path also rewrites an existing `Requires=` unit in place. It resolves the release tag with `git ls-remote --tags` (newest `vX.Y.Z`), **never `api.github.com`**: the REST API allows 60 unauthenticated calls/hour per IP, and workers sharing an egress IP got `curl: (22) 403` mid fleet-upgrade (Oct 2026), the upgrade silently doing nothing. Pinned by `routers/install_script_test.go`; must match lattice-runner's `cmd/setup.go` `serviceTemplate`. |
+| `dbquery/` | Read-only SQL against a managed database instance (`POST /database-instances/{id}/query`): `Classify` (single statement, read verbs only, no lock/file/sleep clauses, no executable comments), `Run` (short-lived connection as the app user, `READ ONLY` transaction always rolled back, statement timeout, row cap). |
 | `deploy/` | Ops shell scripts (`setup.sh`, `update.sh`, `backup.sh`, `docker-compose.prod.yml`) — production host bootstrap, not part of the Go build. |
 | `Dockerfile` / `docker-compose.yml` / `Devfile.yaml` | Build + local orchestration + `dev` CLI wiring. |
 | `.github/workflows/build-and-deploy.yml` | CI: version resolve → buildx → push to `registry.appleby.cloud/lattice-api`. |
@@ -1499,6 +1500,22 @@ generated ones — a mismatch nothing surfaces until a connection is attempted.
 as a `reveal` event, and root-only on explicit request. `GET .../credentials` is deprecated and
 returns root from a plain GET; it is kept only for existing clients.
 
+**Read-only queries** — `POST /database-instances/{id}/query` `[A]` takes `{sql, params?, database?,
+limit?, timeout_seconds?}` and answers `{columns, rows, row_count, truncated, duration_ms}`. It is
+how agents read a managed database (`lattice_query_database` in lattice-mcp) without the
+credentials leaving the control plane. `dbquery` connects from the API host to the worker's
+`ip_address` (else `hostname`) and the instance port as the **application user**, so it sees what
+the app sees. Read-only is layered, never trusted to one check: `Classify` allows one statement
+starting `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`/`WITH` and refuses `FOR UPDATE`/`FOR SHARE`,
+`INTO OUTFILE`, `SLEEP`/`BENCHMARK`/`GET_LOCK` and `/*! */` comments; the statement runs in a
+`READ ONLY` transaction that is always rolled back; `max_statement_time` (MariaDB),
+`MAX_EXECUTION_TIME` (MySQL) or `statement_timeout` (Postgres) bound it (default 15 s, max 60 s);
+rows cap at 500 by default, 5000 max (`truncated: true` past it). Every call writes an audit
+entry (`query` / `query_failed`, SQL truncated to 1000 chars) and a `database` log line to
+Monitor; it is deliberately **not** a `database_instance_events` row, which tracks state.
+Follow-up: a dedicated read-only DB user per instance would make the server, not the
+transaction, the guarantee.
+
 ### Deploy strategies & the deployment monitor
 
 A stack carries a `deployment_strategy` string (default **`rolling`**, set in
@@ -1862,6 +1879,7 @@ automations are explicit actions and are not blocked.
 | GET | `/database-instances/{id}/backup-posture` | `HandleGetDatabaseBackupPosture` (3-2-1 axes, detail and warnings) |
 | GET | `/database-instances/{id}/runs` | `HandleGetDatabaseInstanceRuns` (scheduled attempts, including skipped slots and their reason) |
 | GET | `/database-instances/{id}/metrics` | `HandleGetDatabaseInstanceMetrics` (CPU/memory samples, addressed by worker+container name — the rows exist with `container_id NULL` and had no reader) |
+| POST | `/database-instances/{id}/query` | `HandleQueryDatabase` `[A]` (one read-only statement as the app user; audited) |
 | POST | `/database-instances/{id}/console` | `DatabaseHandler.HandleOpenDatabaseConsole` `[E]` (authorises an exec session; returns the SQL client argv) |
 | GET | `/workers/{id}/port-availability` | `HandleGetWorkerPortAvailability` (claimed host ports + a free suggestion; pass `?port=` to check one) |
 | GET / POST | `/database-instances/{id}/snapshots` | `HandleListSnapshots` / `DatabaseHandler.HandleCreateSnapshot` `[E]` |

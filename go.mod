@@ -18,6 +18,8 @@ require (
 
 require github.com/aidenappl/courier-go v0.1.0
 
+require github.com/lib/pq v1.12.3
+
 require (
 	filippo.io/edwards25519 v1.1.1 // indirect
 	github.com/aidenappl/go-forta v1.13.1
