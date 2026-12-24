@@ -14,6 +14,7 @@ import (
 // before the Courier template existed.
 type Email struct {
 	Event      string // notification event type; "" for the test mail
+	Status     string // the generic template's status colour: error, warning, info or success
 	Subject    string // without the "[Lattice] " prefix
 	Title      string
 	Preheader  string
@@ -55,8 +56,9 @@ func webURL() string {
 	return u
 }
 
-// Data is the `generic` template data for e. Every dynamic value is escaped:
-// body and section bodies are raw HTML in the template.
+// Data is the `generic` template data for e. body and section bodies are raw
+// HTML in the template, so their values are escaped here; facts are text the
+// template escapes.
 func (e Email) Data() map[string]any {
 	d := make(map[string]any, len(brand)+10)
 	for k, v := range brand {
@@ -69,20 +71,20 @@ func (e Email) Data() map[string]any {
 	if e.Preheader != "" {
 		d["preheader"] = e.Preheader
 	}
+	if e.Status != "" {
+		d["status"] = e.Status
+	}
 	if e.Intro != "" {
 		d["body"] = "<p>" + html.EscapeString(e.Intro) + "</p>"
 	}
-	sections := []map[string]any{}
 	if len(e.Facts) > 0 {
-		var b strings.Builder
-		for i, f := range e.Facts {
-			if i > 0 {
-				b.WriteString("<br>")
-			}
-			fmt.Fprintf(&b, "<strong>%s:</strong> %s", html.EscapeString(f.Label), html.EscapeString(f.Value))
+		facts := make([]map[string]any, 0, len(e.Facts))
+		for _, f := range e.Facts {
+			facts = append(facts, map[string]any{"label": f.Label, "value": f.Value})
 		}
-		sections = append(sections, map[string]any{"heading": "Details", "body": b.String()})
+		d["facts"] = facts
 	}
+	sections := []map[string]any{}
 	if e.Detail != nil {
 		sections = append(sections, map[string]any{
 			"heading": e.Detail.Label,
@@ -111,6 +113,7 @@ func when(t time.Time) string {
 func WorkerDisconnectedEmail(workerID int, name string, at time.Time) Email {
 	return Email{
 		Event:      "worker.disconnected",
+		Status:     "warning",
 		Subject:    "Worker Disconnected",
 		Title:      name + " is offline",
 		Preheader:  "Lattice lost its connection to the worker and it hasn't come back.",
@@ -126,6 +129,7 @@ func WorkerDisconnectedEmail(workerID int, name string, at time.Time) Email {
 func WorkerCrashedEmail(workerID int, name, goroutine, panicMsg string, at time.Time) Email {
 	return Email{
 		Event:      "worker.crash",
+		Status:     "error",
 		Subject:    "Worker Crashed",
 		Title:      name + " crashed",
 		Preheader:  "The runner panicked and needs a restart; systemd restarts it if configured.",
@@ -147,6 +151,7 @@ func ContainerUnhealthyEmail(containerID int, name string, at time.Time) Email {
 	}
 	return Email{
 		Event:      "container.unhealthy",
+		Status:     "warning",
 		Subject:    "Container Unhealthy",
 		Title:      name + " is unhealthy",
 		Preheader:  "Its health check keeps returning a non-zero exit code.",
@@ -163,6 +168,7 @@ func ContainerUnhealthyEmail(containerID int, name string, at time.Time) Email {
 func DeploymentTriggeredEmail(deploymentID int, stack, by, strategy string, containers int, at time.Time) Email {
 	return Email{
 		Event:      "deployment.triggered",
+		Status:     "info",
 		Subject:    "Deployment Triggered",
 		Title:      "Deploying " + stack,
 		Preheader:  fmt.Sprintf("Started by %s: %d containers, %s strategy.", by, containers, strategy),
@@ -179,6 +185,7 @@ func DeploymentTriggeredEmail(deploymentID int, stack, by, strategy string, cont
 func ContainerRecreatedEmail(stackID int, stack, container, token string, at time.Time) Email {
 	return Email{
 		Event:      "deployment.triggered",
+		Status:     "info",
 		Subject:    "Deployment Triggered",
 		Title:      "Recreating " + container,
 		Preheader:  fmt.Sprintf("Deploy token %s is recreating one container in %s.", token, stack),
@@ -207,6 +214,7 @@ func DeploymentFailedEmail(deploymentID int, stack, message string, at time.Time
 	facts = append(facts, Fact{"Deployment", fmt.Sprintf("#%d", deploymentID)}, Fact{"Failed", when(at)})
 	return Email{
 		Event:      "deployment.failed",
+		Status:     "error",
 		Subject:    "Deployment Failed",
 		Title:      title,
 		Preheader:  "Containers it had already updated were rolled back.",
@@ -236,6 +244,7 @@ func DeploymentSucceededEmail(deploymentID int, stack string, at time.Time) Emai
 	facts = append(facts, Fact{"Deployment", fmt.Sprintf("#%d", deploymentID)}, Fact{"Finished", when(at)})
 	return Email{
 		Event:      "deployment.success",
+		Status:     "success",
 		Subject:    "Deployment Successful",
 		Title:      title,
 		Preheader:  "Every container is updated and running.",
@@ -253,6 +262,7 @@ func AutoDeployEmail(stackID int, stack, container, image, tag string, at time.T
 	ref := image + ":" + tag
 	return Email{
 		Event:      "image.auto_deploy_requested",
+		Status:     "info",
 		Subject:    "Auto-Deploy Triggered",
 		Title:      "New image for " + stack,
 		Preheader:  ref + " changed in the registry.",
@@ -267,6 +277,7 @@ func AutoDeployEmail(stackID int, stack, container, image, tag string, at time.T
 // TestEmail is the email settings page's "Send test email".
 func TestEmail() Email {
 	return Email{
+		Status:     "info",
 		Subject:    "Test Email",
 		Title:      "Alert email works",
 		Preheader:  "Lattice can reach your alert recipients.",
