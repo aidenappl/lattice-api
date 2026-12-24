@@ -97,7 +97,7 @@ func (e Email) Data() map[string]any {
 		d["action_button_text"] = e.ButtonText
 	}
 	d["hide_unsubscribe"] = true
-	d["footer_text"] = `You get this because Lattice alert email is on. <a href="` + base + `/notifications">Choose which alerts you get</a>.`
+	d["footer_text"] = `You get this because Lattice alert email is on. <a href="` + base + `/notifications" style="color:inherit;text-decoration:underline">Choose which alerts you get</a>.`
 	return d
 }
 
