@@ -88,7 +88,7 @@ func HandleUpdateSMTPConfig(w http.ResponseWriter, r *http.Request) {
 // HandleTestSMTP sends a test email using the current SMTP configuration.
 // POST /admin/smtp-config/test
 func HandleTestSMTP(w http.ResponseWriter, r *http.Request) {
-	err := mailer.SendSync("[Lattice] Test Email", "This is a test email from Lattice. If you received this, your SMTP configuration is working correctly.")
+	err := mailer.SendSync(mailer.TestEmail())
 	if err != nil {
 		responder.SendError(w, http.StatusBadRequest, "SMTP test failed: "+err.Error())
 		return

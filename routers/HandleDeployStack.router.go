@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aidenappl/lattice-api/db"
 	"github.com/aidenappl/lattice-api/mailer"
@@ -64,9 +65,7 @@ func (h *DeployHandler) HandleDeployStack(w http.ResponseWriter, r *http.Request
 	if user.Name != nil {
 		triggeredBy = *user.Name
 	}
-	mailer.Notify("deployment.triggered", "Deployment Triggered",
-		fmt.Sprintf("Stack <strong>%s</strong> deployment triggered by <strong>%s</strong>.\n\nStrategy: %s\nContainers: %d",
-			stack.Name, triggeredBy, stack.DeploymentStrategy, len(*containers)))
+	mailer.Notify(mailer.DeploymentTriggeredEmail(deployment.ID, stack.Name, triggeredBy, stack.DeploymentStrategy, len(*containers), time.Now()))
 
 	deployAuditDetails := stack.Name
 	if targeted {

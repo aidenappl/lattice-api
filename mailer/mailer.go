@@ -79,29 +79,30 @@ func LoadConfig() *SMTPConfig {
 // doSend sends an alert email through the configured provider(s). The
 // settings table decides whether alert email is on and who gets it, for
 // every provider; MAIL_PROVIDER decides how it leaves.
-func doSend(subject, htmlBody string) error {
+func doSend(e Email) error {
 	cfg := LoadConfig()
-	return dispatch(context.Background(), cfg, subject, htmlBody)
+	return dispatch(context.Background(), cfg, e)
 }
 
 // dispatch sends through the provider MAIL_PROVIDER picks.
-func dispatch(ctx context.Context, cfg *SMTPConfig, subject, htmlBody string) error {
+func dispatch(ctx context.Context, cfg *SMTPConfig, e Email) error {
 	if !cfg.Enabled || cfg.Recipients == "" {
 		return fmt.Errorf("email alerts not configured or disabled")
 	}
+	subject := "[Lattice] " + e.Subject
 	switch Provider() {
 	case ProviderCourier:
-		return courierSend(ctx, cfg, subject, htmlBody)
+		return courierSend(ctx, cfg, e)
 	case ProviderBoth:
 		// SMTP is what delivers; Courier's copy is the shadow capture, so
 		// its failure is logged, never returned.
-		err := smtpSend(cfg, subject, htmlBody)
-		if cerr := courierSend(ctx, cfg, subject, htmlBody); cerr != nil && !errors.Is(cerr, ErrSuppressed) {
+		err := smtpSend(cfg, subject, renderEmail(subject, e.Body))
+		if cerr := courierSend(ctx, cfg, e); cerr != nil && !errors.Is(cerr, ErrSuppressed) {
 			logger.WarnCtx(ctx, "mailer", "courier shadow send failed", logger.F{"error": cerr, "subject": subject})
 		}
 		return err
 	default:
-		return smtpSend(cfg, subject, htmlBody)
+		return smtpSend(cfg, subject, renderEmail(subject, e.Body))
 	}
 }
 
@@ -153,16 +154,17 @@ var (
 )
 
 // SendSync sends an email synchronously and returns any error.
-func SendSync(subject, body string) error {
-	return doSend(subject, renderEmail(subject, body))
+func SendSync(e Email) error {
+	return doSend(e)
 }
 
 // Send sends an email asynchronously (fire-and-forget).
-func Send(subject, body string) {
+func Send(e Email) {
+	subject := e.Subject
 	go func() {
 		defer logger.Recover("mailer.send", logger.F{"subject": subject})
 		ctx := monitor.WithJobID(context.Background(), monitor.NewJobID())
-		if err := doSend(subject, renderEmail(subject, body)); errors.Is(err, ErrSuppressed) {
+		if err := doSend(e); errors.Is(err, ErrSuppressed) {
 			// Not a failure to retry or alert on: Courier refused every
 			// recipient because they bounced or complained before.
 			logger.WarnCtx(ctx, "mailer", "every recipient is suppressed", logger.F{"error": err, "subject": subject})
@@ -176,12 +178,12 @@ func Send(subject, body string) {
 
 // Notify sends an email if SMTP is configured and the event type is enabled.
 // For events with cooldowns/thresholds, use ShouldAlert/TrackUnhealthy first.
-func Notify(eventType, subject, body string) {
-	cfg := GetEventConfig(eventType)
+func Notify(e Email) {
+	cfg := GetEventConfig(e.Event)
 	if !cfg.Enabled {
 		return
 	}
-	Send(fmt.Sprintf("[Lattice] %s", subject), body)
+	Send(e)
 }
 
 // renderEmail wraps a plain-text body in an HTML email template.
