@@ -256,7 +256,12 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			})
 			if cn, _ := msg.Payload["container_name"].(string); cn != "" {
 				if message, _ := msg.Payload["message"].(string); message != "" {
+					// The managed container's own name when there is one, so
+					// "courier-worker" is not cut to "courier" (APL-1197).
 					canonical := stripDeploySuffix(cn)
+					if c, err := containerNameCache.LookupReported(cn); err == nil {
+						canonical = c.Name
+					}
 					lcPayload := map[string]any{
 						"container_name": canonical,
 						"event":          "deploy",

@@ -335,6 +335,15 @@ This repo follows the global Go standards. Specifics and deviations:
   overwrites `missing` (stamping `started_at`), and `handleContainerSync` reports the recovery so the
   scanner rescans and the anomaly clears at once. Runners older than this send no inventory, and
   nothing changes for them.
+- **Reported container names resolve exact-first** (APL-1197, `containerCache.LookupReported`).
+  Runner messages name containers, and a legacy deploy suffix (`myapp-x7k2m9`) is stripped only
+  when no active container has the exact name. `stripDeploySuffix` can't tell a suffix from a real
+  name part: stripping first turned `courier-worker` into `courier`, so its status, health, metrics
+  and lifecycle logs never matched its row (Monitor b023f768, 254k `could not find container`
+  errors). Use `LookupReported` for any runner-reported name, never `stripDeploySuffix` first.
+  A `container_status` for a name with no active row (unmanaged, or deleted in the dashboard: the
+  delete sends `remove` and deactivates the row before the runner replies) is a debug line, not
+  an error; it is still broadcast to admins.
 - **`containers.started_at` has three writers** (APL-672): a `container_status` action (`start`,
   `restart`, `recreate`, `unpause`), a `container_sync` transition from non-running to `running`, and
   **deployment completion** (`deploymentCompletionContainerUpdate`: a `deployed` stamps every
