@@ -116,11 +116,14 @@ type ServerView struct {
 	// (APL-1024).
 	AgentLatestVersion *string `json:"agent_latest_version"`
 	AgentOutdated      bool    `json:"agent_outdated"`
+	// MaintHelperOutdated: the SYSTEM maintenance helper is present but its
+	// copy is not the agent's release (APL-931; see MaintHelperOutdated).
+	MaintHelperOutdated bool `json:"maint_helper_outdated"`
 }
 
 // view builds a ServerView.
 func (h *ServerHandler) view(s structs.Server, imageNames []string) ServerView {
-	v := ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID), ImageNames: imageNames}
+	v := ServerView{Server: s, Connected: h.HostHub.IsConnected(s.ID), ImageNames: imageNames, MaintHelperOutdated: MaintHelperOutdated(&s)}
 	if latest := h.Releases.Peek(); latest != "" {
 		v.AgentLatestVersion = &latest
 		v.AgentOutdated = AgentOutdated(s.AgentVersion, latest)

@@ -260,6 +260,13 @@ func SetServerAgentOutdatedSince(engine db.Queryable, serverID int, since *time.
 	return err
 }
 
+// SetServerMaintHelper records host_capacity's maint_helper and
+// maint_helper_version (nil: not reported) (APL-931).
+func SetServerMaintHelper(engine db.Queryable, serverID int, helper, version *string) error {
+	_, err := engine.Exec("UPDATE servers SET maint_helper = ?, maint_helper_version = ? WHERE id = ?", helper, version, serverID)
+	return err
+}
+
 // OpUpdate sets the non-nil fields.
 type OpUpdate struct {
 	Status, Step, Error, JobID *string

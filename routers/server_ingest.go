@@ -236,7 +236,11 @@ func (h *ServerHandler) HandleHostMessage(ctx context.Context, serverID int, msg
 			if err := query.ReplaceServerVMs(tx, serverID, VMsFromCapacity(c), now); err != nil {
 				return err
 			}
-			return query.ReplaceServerImages(tx, serverID, ImagesFromCapacity(c), now)
+			if err := query.ReplaceServerImages(tx, serverID, ImagesFromCapacity(c), now); err != nil {
+				return err
+			}
+			helper, version := MaintHelperFromCapacity(c)
+			return query.SetServerMaintHelper(tx, serverID, helper, version)
 		}); err != nil {
 			return err
 		}

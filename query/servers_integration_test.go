@@ -42,7 +42,7 @@ func serversDB(t *testing.T) *sql.DB {
 	if _, err := conn.Exec(`CREATE TABLE workers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL, active TINYINT(1) NOT NULL DEFAULT 1)`); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{"030_servers.sql", "031_server_metrics.sql", "032_vms.sql", "033_agent_vm_controls.sql", "034_server_operations.sql", "035_server_images.sql", "036_server_ops_move.sql", "037_agent_outdated.sql", "038_vm_token_rotation.sql"} {
+	for _, file := range []string{"030_servers.sql", "031_server_metrics.sql", "032_vms.sql", "033_agent_vm_controls.sql", "034_server_operations.sql", "035_server_images.sql", "036_server_ops_move.sql", "037_agent_outdated.sql", "038_vm_token_rotation.sql", "039_maint_helper.sql"} {
 		mig, err := os.ReadFile("../db/migrations/" + file)
 		if err != nil {
 			t.Fatal(err)

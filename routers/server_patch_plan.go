@@ -102,20 +102,24 @@ type PlanEstimate struct {
 
 // ServerOpPlan is what a run will do and what blocks it.
 type ServerOpPlan struct {
-	Kind              string              `json:"kind"`
-	MoveStateless     bool                `json:"move_stateless"`
-	ServerID          int                 `json:"server_id"`
-	ServerName        string              `json:"server_name"`
-	Updates           []PlanUpdate        `json:"updates"`
-	RebootRequired    bool                `json:"reboot_required"`
-	Licence           *socket.HostLicence `json:"licence,omitempty"`
-	ManagedVMs        []PlanVM            `json:"managed_vms"`
-	Workers           []PlanWorker        `json:"workers"`
-	UnmanagedVMs      []PlanUnmanagedVM   `json:"unmanaged_vms"`
-	RequiresAck       bool                `json:"requires_unmanaged_ack"`
-	Blockers          []string            `json:"blockers"`
-	Ready             bool                `json:"ready"`
-	EstimatedDowntime PlanEstimate        `json:"estimated_downtime"`
+	Kind           string              `json:"kind"`
+	MoveStateless  bool                `json:"move_stateless"`
+	ServerID       int                 `json:"server_id"`
+	ServerName     string              `json:"server_name"`
+	Updates        []PlanUpdate        `json:"updates"`
+	RebootRequired bool                `json:"reboot_required"`
+	Licence        *socket.HostLicence `json:"licence,omitempty"`
+	ManagedVMs     []PlanVM            `json:"managed_vms"`
+	Workers        []PlanWorker        `json:"workers"`
+	UnmanagedVMs   []PlanUnmanagedVM   `json:"unmanaged_vms"`
+	RequiresAck    bool                `json:"requires_unmanaged_ack"`
+	Blockers       []string            `json:"blockers"`
+	// MaintHelper is the server's maint_helper (APL-931; null: unknown);
+	// missing is a blocker. Warnings do not block (an outdated helper).
+	MaintHelper       *string      `json:"maint_helper"`
+	Warnings          []string     `json:"warnings"`
+	Ready             bool         `json:"ready"`
+	EstimatedDowntime PlanEstimate `json:"estimated_downtime"`
 }
 
 // PlanInputWorker is a worker the planner knows about.
@@ -245,7 +249,8 @@ func ChooseMoveTarget(targets []PlanTarget) *PlanTarget {
 // BuildServerOpPlan plans a patch or rearm of one server.
 func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 	p := ServerOpPlan{Kind: in.Kind, MoveStateless: in.MoveStateless, ServerID: in.Server.ID, ServerName: in.Server.Name, Licence: in.Licence,
-		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{}}
+		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{},
+		MaintHelper: in.Server.MaintHelper, Warnings: []string{}}
 	block := func(msg string) { p.Blockers = append(p.Blockers, msg) }
 
 	if !in.Connected {
@@ -267,6 +272,15 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 		if !hasMod[m] {
 			block(m + " is not in the server's writable_modules")
 		}
+	}
+	// Every patch and rearm step on the host (updates_install,
+	// licence_rearm, host_reboot) needs an administrator: an unelevated
+	// agent without its SYSTEM helper would fail them after the workers
+	// were drained (APL-931).
+	if MaintHelperMissing(&in.Server) {
+		block("the SYSTEM maintenance helper is missing (maint_helper_missing): " + MaintHelperInstallHint)
+	} else if MaintHelperOutdated(&in.Server) {
+		p.Warnings = append(p.Warnings, maintHelperOutdatedWarning(&in.Server))
 	}
 
 	switch in.Kind {

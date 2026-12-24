@@ -160,6 +160,7 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 	now := s.now()
 	var names []string
 	refusals := map[string]any{}
+	missingHelper := []map[string]any{}
 	others := map[int]bool{}
 	for _, o := range ops {
 		others[o.ServerID] = true
@@ -193,10 +194,17 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 		if msg := RunRefusal(fresh, ack); msg != "" {
 			refusals[srv.Name] = map[string]any{"server_id": srv.ID, "reason": msg, "blockers": fresh.Blockers,
 				"requires_unmanaged_ack": fresh.RequiresAck, "unmanaged_vms": fresh.UnmanagedVMs, "workers": fresh.Workers}
+			if MaintHelperMissing(srv) {
+				missingHelper = append(missingHelper, map[string]any{"server_id": srv.ID, "name": srv.Name})
+			}
 		}
 	}
 	if !ConfirmMatches(names, typed) {
 		responder.SendErrorWithData(w, http.StatusBadRequest, "type the server name to confirm", 1000, map[string]any{"servers": names})
+		return
+	}
+	if len(missingHelper) > 0 {
+		sendVMError(w, MaintHelperMissingError(missingHelper, refusals, move), "")
 		return
 	}
 	if len(refusals) > 0 {

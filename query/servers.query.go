@@ -19,7 +19,8 @@ var serverColumns = []string{
 	"servers.build", "servers.ubr", "servers.edition", "servers.hypervisor", "servers.agent_version",
 	"servers.capabilities", "servers.writable_modules", "servers.status", "servers.last_seen_at",
 	"servers.cpu_overcommit_ratio", "servers.ram_reserve_mb", "servers.vm_storage_path", "servers.vm_vswitch",
-	"servers.maintenance_until", "servers.agent_provisioning_enabled", "servers.agent_outdated_since", "servers.updated_at", "servers.created_at",
+	"servers.maintenance_until", "servers.agent_provisioning_enabled", "servers.agent_outdated_since",
+	"servers.maint_helper", "servers.maint_helper_version", "servers.updated_at", "servers.created_at",
 }
 
 // rawJSON turns a scanned JSON column (nil for NULL) into a RawMessage that
@@ -44,7 +45,8 @@ func scanServer(row scanner) (*structs.Server, error) {
 	var caps, writable []byte
 	err := row.Scan(&s.ID, &s.Name, &s.Hostname, &s.OSFamily, &s.OSVersion, &s.Build, &s.UBR, &s.Edition,
 		&s.Hypervisor, &s.AgentVersion, &caps, &writable, &s.Status, &s.LastSeenAt, &s.CPUOvercommitRatio,
-		&s.RAMReserveMB, &s.VMStoragePath, &s.VMVSwitch, &s.MaintenanceUntil, &s.AgentProvisioningEnabled, &s.AgentOutdatedSince, &s.UpdatedAt, &s.CreatedAt)
+		&s.RAMReserveMB, &s.VMStoragePath, &s.VMVSwitch, &s.MaintenanceUntil, &s.AgentProvisioningEnabled, &s.AgentOutdatedSince,
+		&s.MaintHelper, &s.MaintHelperVersion, &s.UpdatedAt, &s.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
