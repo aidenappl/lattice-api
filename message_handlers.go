@@ -38,6 +38,10 @@ type networkSnapshot struct {
 
 // stripDeploySuffix removes a 6-char alphanumeric deploy suffix from a container name.
 // e.g., "hillview-auth-api-x7k2m9" -> "hillview-auth-api"
+//
+// It can't tell a suffix from a real name part ("courier-worker" -> "courier"):
+// resolve a reported name with containerNameCache.LookupReported, which tries
+// the exact name first, never by stripping first.
 func stripDeploySuffix(name string) string {
 	idx := strings.LastIndex(name, "-")
 	if idx == -1 || idx == len(name)-1 {
@@ -192,11 +196,7 @@ func handleContainerMetrics(workerID int, payload map[string]any) {
 		}
 
 		// Resolve container name to DB ID
-		lookupName := name
-		if canonical := stripDeploySuffix(name); canonical != name {
-			lookupName = canonical
-		}
-		if c, err := containerNameCache.GetContainerByName(lookupName); err == nil {
+		if c, err := containerNameCache.LookupReported(name); err == nil {
 			cmReq.ContainerID = &c.ID
 		}
 
@@ -549,11 +549,16 @@ func handleContainerStatus(ctx context.Context, workerID int, payload map[string
 		return enriched
 	}
 
-	lookupName := containerName
-	if canonical := stripDeploySuffix(containerName); canonical != containerName {
-		lookupName = canonical
+	c, err := containerNameCache.LookupReported(containerName)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No active container has this name: the runner acted on a container
+		// Lattice doesn't manage, or whose row is gone — a container deleted in
+		// the dashboard is sent "remove" and deactivated straight away, so the
+		// runner's "remove succeeded" arrives after its row is inactive. There
+		// is no row to update; the admin broadcast still carries the report.
+		logger.DebugCtx(ctx, "container", "status ignored: no active container has this name", logger.F{"container_name": containerName, "action": action})
+		return enriched
 	}
-	c, err := containerNameCache.GetContainerByName(lookupName)
 	if err != nil {
 		logger.ErrorCtx(ctx, "container", "could not find container", logger.F{"container_name": containerName, "error": err})
 		return enriched
@@ -643,11 +648,7 @@ func handleLifecycleLog(ctx context.Context, workerID int, payload map[string]an
 
 	if containerName != "" {
 		logReq.ContainerName = &containerName
-		lookupName := containerName
-		if canonical := stripDeploySuffix(containerName); canonical != containerName {
-			lookupName = canonical
-		}
-		if c, err := containerNameCache.GetContainerByName(lookupName); err == nil {
+		if c, err := containerNameCache.LookupReported(containerName); err == nil {
 			logReq.ContainerID = &c.ID
 		}
 	}
@@ -686,11 +687,7 @@ func handleContainerHealthStatus(ctx context.Context, payload map[string]any) {
 		return
 	}
 
-	lookupName := containerName
-	if canonical := stripDeploySuffix(containerName); canonical != containerName {
-		lookupName = canonical
-	}
-	c, err := containerNameCache.GetContainerByName(lookupName)
+	c, err := containerNameCache.LookupReported(containerName)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Not a Lattice-managed container — e.g. a database instance's
 		// lattice-db-* container, whose health arrives separately as
@@ -733,16 +730,10 @@ func handleContainerSync(workerID int, payload map[string]any) (recovered bool) 
 		return false
 	}
 
-	c, err := containerNameCache.GetContainerByName(containerName)
+	c, err := containerNameCache.LookupReported(containerName)
 	if err != nil {
-		// Try stripping a 6-char deploy suffix (e.g., "myapp-x7k2m9" -> "myapp")
-		if canonical := stripDeploySuffix(containerName); canonical != containerName {
-			c, err = containerNameCache.GetContainerByName(canonical)
-		}
-		if err != nil {
-			// Container not managed by Lattice — ignore
-			return false
-		}
+		// Container not managed by Lattice — ignore
+		return false
 	}
 
 	// The old copy of a stack a patch run moved off this worker.

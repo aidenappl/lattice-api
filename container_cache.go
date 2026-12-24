@@ -85,6 +85,25 @@ func (c *containerCache) GetContainerByName(name string) (*structs.Container, er
 	return container, nil
 }
 
+// LookupReported resolves a container name a runner reported: the exact name
+// first, then, only if no active container has it, the name with a legacy
+// 6-char deploy suffix stripped ("myapp-x7k2m9" -> "myapp").
+//
+// Exact first matters: the suffix test is only "six lowercase letters or digits
+// after the last dash", which real names pass too. Stripping first turned
+// "courier-worker" into "courier", a name with no container, so every report
+// about courier-worker missed (APL-1197, Monitor b023f768). A miss on both is
+// the caller's sql.ErrNoRows.
+func (c *containerCache) LookupReported(name string) (*structs.Container, error) {
+	container, err := c.GetContainerByName(name)
+	if errors.Is(err, sql.ErrNoRows) {
+		if canonical := stripDeploySuffix(name); canonical != name {
+			return c.GetContainerByName(canonical)
+		}
+	}
+	return container, err
+}
+
 // LookupForLog is GetContainerByName for the container-log path, which also
 // remembers misses for unmanagedTTL and returns errUnmanagedContainer for
 // them. The status and heartbeat paths must not use it: a container created
