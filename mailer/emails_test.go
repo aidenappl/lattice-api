@@ -46,13 +46,27 @@ func TestEmailData(t *testing.T) {
 					t.Errorf("%s not https: %v", k, d[k])
 				}
 			}
+			switch d["status"] {
+			case "error", "warning", "info", "success":
+			default:
+				t.Errorf("status %v", d["status"])
+			}
+			if facts, ok := d["facts"].([]map[string]any); ok {
+				for _, f := range facts {
+					if f["label"] == "" || f["value"] == nil {
+						t.Errorf("fact %v", f)
+					}
+				}
+			} else if e.Event != "" {
+				t.Error("alert without facts")
+			}
+			// body and section bodies are raw HTML in the template; facts are
+			// escaped by it.
 			html := d["body"].(string)
 			if secs, ok := d["sections"].([]map[string]any); ok {
 				for _, s := range secs {
 					html += s["body"].(string)
 				}
-			} else if e.Event != "" {
-				t.Error("alert without sections")
 			}
 			if strings.Contains(html, "<script") || strings.Contains(html, "<img") {
 				t.Errorf("unescaped input: %s", html)
