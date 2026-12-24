@@ -30,8 +30,14 @@ type Server struct {
 	// AgentOutdatedSince: first seen behind the latest lattice-host release
 	// (APL-1024); nil while current or unknown.
 	AgentOutdatedSince *time.Time `json:"agent_outdated_since"`
-	UpdatedAt          time.Time  `json:"updated_at"`
-	CreatedAt          time.Time  `json:"created_at"`
+	// MaintHelper is how windows.* maintenance can run on the host
+	// (APL-931, host_capacity): not_needed, present or missing; nil until
+	// an agent that reports it (v0.0.15+) does. MaintHelperVersion is the
+	// release of the SYSTEM helper's protected copy.
+	MaintHelper        *string   `json:"maint_helper"`
+	MaintHelperVersion *string   `json:"maint_helper_version"`
+	UpdatedAt          time.Time `json:"updated_at"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 // Server status values.

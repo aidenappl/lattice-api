@@ -44,8 +44,9 @@ rows in this database.
   `db/migrations/033_agent_vm_controls.sql`; see *Agent controls for VMs*), `server_operations` (and
   `vms.destroy_reason`, from `db/migrations/034_server_operations.sql`), `server_images` (from
   `db/migrations/035_server_images.sql`; see *Servers*), `servers.agent_outdated_since` (from
-  `db/migrations/037_agent_outdated.sql`; see *Agent self-update and image builds*), and the
-  log/metric tables.
+  `db/migrations/037_agent_outdated.sql`; see *Agent self-update and image builds*),
+  `servers.maint_helper` and `maint_helper_version` (from `db/migrations/039_maint_helper.sql`; see
+  *The SYSTEM maintenance helper*), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -191,7 +192,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `query/vm_token_rotation_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `routers/server_ops_move_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `query/vm_token_rotation_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `routers/server_ops_move_integration_test.go`, `routers/maint_helper_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -751,8 +752,9 @@ Performance Monitor Users / Event Log Readers (by SID) → grant it **modify on
 stages and swaps the exe there; skipped on a DC, where the service is SYSTEM) → restrict
 `C:\ProgramData\Lattice` (SYSTEM + Administrators full, service account modify; on the directory
 only, **never `/T`**: that left the files `join` wrote with an empty DACL and the service exited 1)
-→ `icacls "$DataDir\*" /reset /T` so those files inherit → `service start` → wait 5 s and fail
-unless `LatticeHost` is Running. **Domain controllers** (`Win32_ComputerSystem.DomainRole` ≥ 4) have no
+→ `icacls "$DataDir\*" /reset /T` so those files inherit → **`service install-helper`** (the
+SYSTEM maintenance helper, lattice-host v0.0.15+; not on a DC; a failure only warns, see *The SYSTEM
+maintenance helper*) → `service start` → wait 5 s and fail unless `LatticeHost` is Running. **Domain controllers** (`Win32_ComputerSystem.DomainRole` ≥ 4) have no
 local groups and AD refuses the virtual account in its builtin groups (error 87), so there the
 service runs as **LocalSystem** (`service install --account LocalSystem`, `sc.exe config` fallback),
 the group step is skipped and the ACL has no LatticeHost ACE; the installer prints a warning.
@@ -783,7 +785,7 @@ both together, and tell the other side first). Same envelope as the worker proto
 | host → API | `host_inventory` | stored whole in `server_inventory.data` |
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
-| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017) |
+| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017); `maint_helper` and `maint_helper_version` go to `servers` (APL-931, `MaintHelperFromCapacity`: an unknown value or an older agent's absent one is NULL, the version only while `present`, at most 32 chars) |
 | host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930), `srvop-…` a patch/rearm run (APL-931), `srvjob-<plan uuid>` an agent update or image build (APL-1024) |
 | API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
 | API → host | `vm_create` | `{job_id, lattice_vm_id, name, vcpus, ram_mb, disk_gb, image, vswitch, mac, vlan_id?, storage_path?, seed{user_data, meta_data, network_config?}, keep_on_failure?, start_delay_s?}`; steps clone_image → resize_disk → seed_iso → new_vm → configure → start; success detail `{hv_id, vm_name, mac, vhd_path, dir}` |
@@ -959,7 +961,11 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   `unmanaged_vms` are VMs Lattice does not manage: `host_reboot` does not consider them and they go
   down with the host, so a running one sets `requires_unmanaged_ack`. `estimated_downtime` is rough
   (VM shutdown + install/rearm + reboot + VM start). `blockers` lists every reason it cannot run;
-  `ready` is no blockers. A plan lives 15 minutes and runs once.
+  `ready` is no blockers. A plan lives 15 minutes and runs once. The plan carries the server's
+  `maint_helper`: **`missing` is a blocker** (every host step of a patch or rearm needs an
+  administrator, and an unelevated agent without its SYSTEM helper would fail `updates_install`
+  only after the workers were drained); `warnings` (never blocking) names an outdated helper copy.
+  Unknown (NULL, an agent older than v0.0.15) does not block.
 - **Without `move_stateless`** (the default) Lattice never moves stacks: any active stack or managed
   database left on an affected worker is a blocker, and the run is refused (`409`,
   `data.refusals` per server) until the operator moves them (change the stack's worker and deploy).
@@ -1013,6 +1019,11 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   and `move_stateless` on each. A plan that expired or was already used answers `409`, `error_code 4113`, `data
   {code: "plan_expired", reason: "expired" | "used", plan_id, operation_id, server_id, status,
   expires_at}` on all three run routes (also when it expires between the check and the claim).
+  When a refused server's `maint_helper` is `missing` the run answers `409`, `error_code 4114`,
+  `data {code: "maint_helper_missing", servers: [{server_id, name}], refusals, move_stateless}`
+  instead of the generic refusal, and starts nothing. A host step that fails `maint_helper_missing`
+  anyway (the helper removed after planning) fails the step with the fix in its error
+  (`HostJobErrorText`).
   Steps (`OpSteps`, after `move_stacks` with the flag): `maintenance_on` (12 h) → `drain_check` (re-plan; a rolling run's later servers are
   checked when their turn comes) → `vm_shutdown` (graceful `vm_stop` of running managed VMs) →
   `updates_install` (the planned ids) or `licence_rearm` → `host_reboot` (`allow_running_vms`
@@ -1082,6 +1093,33 @@ pinned by `TestVMRoutesAreScopeGated`): an API token gets 403 / 4031.
   installs refuse `host_update` with `install_dir_not_writable` / `restart_not_armed` until the
   installer is re-run.
 
+### The SYSTEM maintenance helper (APL-931)
+
+The agent runs as `NT SERVICE\LatticeHost`, which is not an administrator, so Windows Update,
+`slmgr` and `shutdown` refuse it (Sterling: the update search failed `0x80070005` and reported
+nothing pending). lattice-host v0.0.15+ runs `updates_install`, `licence_rearm`, `host_reboot` and
+its update search through the `LatticeHostMaint` scheduled task, which runs a protected copy of the
+agent (`C:\Program Files\Lattice Host Maint\lattice-host-maint.exe`, writable only by SYSTEM and
+Administrators) as SYSTEM on request; the service account can ask for those fixed actions but cannot
+change what runs as SYSTEM (lattice-host AGENTS.md has the threat model).
+
+- **Reported** in `host_capacity` (`socket.HostCapacity.MaintHelper`, `MaintHelperVersion`):
+  `not_needed` (the agent is elevated: LocalSystem on a DC), `present` (the task is installed;
+  `maint_helper_version` is its copy's release) or `missing` (the host steps fail
+  `maint_helper_missing`). Stored on `servers.maint_helper` / `maint_helper_version` (039), NULL
+  until an agent that reports them does, and returned on the server list and detail with
+  **`maint_helper_outdated`** (`MaintHelperOutdated`: `present` and the copy's version, or an
+  unreadable one, differs from `agent_version`; an unknown agent version never counts). The agent
+  updates its copy itself (`helper_update`, a minute after it starts); one that stays behind
+  failed to, and lattice-host's log says why.
+- **Planner:** `missing` blocks patch and rearm plans; outdated is a plan warning. **Run routes:**
+  `409 4114 maint_helper_missing` (see *Server patching and licence rearm*).
+- **Fix:** `lattice-host.exe service install-helper` as an administrator on the host, or re-run
+  the install script (`install/host.ps1` runs it on every non-DC install and re-run, after the
+  ProgramData ACL reset, which would otherwise leave the request directory writable by the
+  service account and the helper refusing every request). `MaintHelperInstallHint` is the text
+  every refusal carries.
+
 ### Agent controls for VMs (APL-929)
 
 `routers/vm_agent_guard.go` (`AgentControls`) applies to **API-token** requests only; people are
@@ -1140,6 +1178,7 @@ host safety.
 | 403 | 4111 | `image_not_allowed` | `allowed_images` |
 | 400 | 4112 | `image_not_found` | `server_id` (null for `"auto"`), `image`, `available_images` (people too) |
 | 409 | 4113 | `plan_expired` | server patch/rearm run routes (people only): `reason` (`expired` \| `used`), `plan_id`, `operation_id`, `server_id`, `status`, `expires_at` |
+| 409 | 4114 | `maint_helper_missing` | server patch/rearm run routes (people only): `servers` (`server_id`, `name`), `refusals`, `move_stateless` |
 
 | Env var | Default | |
 |---|---|---|
@@ -1866,7 +1905,7 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected`, `image_names`, `agent_latest_version` and `agent_outdated`) |
+| GET | `/servers` | `ServerHandler.HandleListServers` (each with `connected`, `image_names`, `agent_latest_version`, `agent_outdated`, `maint_helper`, `maint_helper_version` and `maint_helper_outdated`) |
 | POST | `/servers/join-tokens` | `HandleCreateHostJoinToken` `[S]` → `{token, expires_at}` once |
 | GET | `/servers/{id}` | `ServerHandler.HandleGetServer` → `{server, connected, live, capacity, images}` (`images`: the golden images from the last `host_capacity`, by name, newest build first; `server.image_names`) |
 | PATCH | `/servers/{id}` | `ServerHandler.HandleUpdateServer` `[S]` (`name`, `cpu_overcommit_ratio` 1–16, `ram_reserve_mb`, `vm_storage_path`, `vm_vswitch`; `""` clears the last two) |
@@ -2421,6 +2460,9 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-931: server operations, move_stateless runs (fake host and mover), 4113 plan_expired
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run 'TestServerOperationsWithDB|TestPatchRun|TestRunRoutes' -v ./routers/
+# APL-931: maint_helper ingest and server detail (039), 4114 maint_helper_missing
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run MaintHelper -v ./routers/
 # APL-930: VM seed-token rotation columns (038) and the unfinished-rotation lookup
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run TestVMTokenRotationColumns -v ./query/

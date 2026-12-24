@@ -118,6 +118,30 @@ func TestInstallHostScriptContract(t *testing.T) {
 			t.Errorf("install/host.ps1 is missing %q", want)
 		}
 	}
+	// APL-931: the SYSTEM maintenance helper. A fresh install registers it in
+	// service install; every run (re-runs too) runs service install-helper
+	// after the ProgramData ACL reset, which would otherwise leave the maint
+	// directory writable by the service account (the helper then refuses
+	// everything), and before the service starts, never on a DC, and only
+	// warns on failure (the service must still start).
+	helper := strings.Index(script, "& $ExePath service install-helper")
+	if helper < 0 {
+		t.Fatal("install/host.ps1 must run service install-helper")
+	}
+	if helper < strings.Index(script, `"$DataDir\*" /reset /T`) || helper > strings.Index(script, "& $ExePath service start") {
+		t.Error("install/host.ps1 must run service install-helper after the ProgramData ACL reset and before service start")
+	}
+	if !strings.Contains(script[max(helper-200, 0):helper], "if (-not $IsDomainController) {") {
+		t.Error("install/host.ps1 must not install the maintenance helper on a domain controller")
+	}
+	after := script[helper:]
+	if end := strings.Index(after, "\n}\n"); end > 0 {
+		after = after[:end]
+	}
+	if strings.Contains(after, "Fail ") || !strings.Contains(after, "warning: the maintenance helper could not be installed") {
+		t.Error("install/host.ps1 must warn, not fail, when service install-helper fails")
+	}
+
 	grant := strings.Index(script, "icacls.exe $InstallDir")
 	if grant < 0 || grant < strings.Index(script, "service install --no-start") || grant > strings.Index(script, "service start") {
 		t.Error("install/host.ps1 must grant the install dir after service install and before service start")

@@ -216,6 +216,25 @@ if (Get-ChildItem -LiteralPath $DataDir -Force) {
     if ($LASTEXITCODE -ne 0) { Fail "could not reset the ACLs of the files in $DataDir" }
 }
 
+# The SYSTEM maintenance helper (APL-931, lattice-host v0.0.15+). The agent
+# is not an administrator, so Windows Update, slmgr and shutdown (patch and
+# rearm runs) go through the LatticeHostMaint scheduled task, which runs a
+# protected copy of this exe (C:\Program Files\Lattice Host Maint) as SYSTEM.
+# 'service install' registers it on a fresh install; on a re-run the service
+# already exists and 'service install-helper' registers or repairs it. It runs
+# here in both cases, after the reset above: that reset leaves the request
+# directory ($DataDir\maint) inheriting the service account's modify, and the
+# helper refuses every request until install-helper restores its ACL. Not on a
+# DC (LocalSystem is already elevated). A failure is a warning: the agent still
+# runs, and Lattice shows maint_helper missing and blocks patch and rearm runs.
+if (-not $IsDomainController) {
+    Step 'Installing the SYSTEM maintenance helper'
+    & $ExePath service install-helper
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "warning: the maintenance helper could not be installed: patch and rearm runs stay blocked (maint_helper missing) until '$ExePath service install-helper' succeeds as an administrator" -ForegroundColor Yellow
+    }
+}
+
 Step 'Starting the service'
 & $ExePath service start
 if ($LASTEXITCODE -ne 0) { Fail 'service start failed (see the Application event log, source lattice-host)' }

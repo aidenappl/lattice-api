@@ -676,7 +676,7 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 			return nil, err
 		}
 		if j.Status != "succeeded" {
-			return nil, fmt.Errorf("licence_rearm failed: %s", j.Error)
+			return nil, fmt.Errorf("licence_rearm failed: %s", HostJobErrorText(j.Error))
 		}
 		return nil, nil
 
@@ -688,7 +688,7 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 			return nil, err
 		}
 		if j.Status != "succeeded" {
-			return nil, fmt.Errorf("host_reboot refused: %s", j.Error)
+			return nil, fmt.Errorf("host_reboot refused: %s", HostJobErrorText(j.Error))
 		}
 		// The restart is scheduled: see the agent go away.
 		err = s.waitFor(ctx, dur(s.RebootDownTimeout, 15*time.Minute), func() (bool, error) { return !s.hostUp(sid), nil })
@@ -831,7 +831,7 @@ func (s *ServerOps) installResult(r *opRun, j socket.HostJobStatus, err error) (
 			r.noBoot = true
 			return detail, nil
 		}
-		return detail, fmt.Errorf("updates_install failed: %s", j.Error)
+		return detail, fmt.Errorf("updates_install failed: %s", HostJobErrorText(j.Error))
 	}
 	return detail, nil
 }

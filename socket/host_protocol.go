@@ -255,7 +255,23 @@ type HostCapacity struct {
 	Storage           []HostVolumeSpace `json:"storage"`
 	VSwitches         json.RawMessage   `json:"vswitches"`
 	Images            []HostImage       `json:"images"`
+	// MaintHelper says how windows.* maintenance can run (APL-931,
+	// lattice-host v0.0.15+; "" from older agents): not_needed (the agent
+	// is elevated), present (the LatticeHostMaint SYSTEM helper task is
+	// installed) or missing (updates_install, licence_rearm and host_reboot
+	// fail with maint_helper_missing). MaintHelperVersion is the release of
+	// the helper's protected copy (C:\Program Files\Lattice Host Maint) when
+	// present; the agent updates it to its own after it starts.
+	MaintHelper        string `json:"maint_helper,omitempty"`
+	MaintHelperVersion string `json:"maint_helper_version,omitempty"`
 }
+
+// Values of HostCapacity.MaintHelper.
+const (
+	MaintHelperNotNeeded = "not_needed"
+	MaintHelperPresent   = "present"
+	MaintHelperMissing   = "missing"
+)
 
 type HostCapacityVM struct {
 	HVID        string `json:"hv_id"`
@@ -485,6 +501,10 @@ const (
 	HostErrNoRearms       = "no_rearms_left"
 	HostErrVMsRunning     = "vms_running"
 	HostErrNothingToApply = "nothing_to_install"
+	// HostErrMaintHelperMissing: the agent is not elevated and the SYSTEM
+	// maintenance helper is not installed (APL-931), so updates_install,
+	// licence_rearm and host_reboot cannot run.
+	HostErrMaintHelperMissing = "maint_helper_missing"
 )
 
 // VMCreateResult is vm_create's succeeded detail.
