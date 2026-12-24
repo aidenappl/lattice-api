@@ -168,8 +168,7 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 		wID := session.WorkerID
 		wName := workerName
 		mailer.ScheduleDisconnectAlert(wID, func() {
-			mailer.Notify("worker.disconnected", "Worker Disconnected",
-				fmt.Sprintf("<strong>%s</strong> has gone offline.\n\nThe WebSocket connection to this worker was lost. This could be caused by a network interruption, a restart, or a crash.\n\nCheck the worker status in the Lattice dashboard for more details.", wName))
+			mailer.Notify(mailer.WorkerDisconnectedEmail(wID, wName, time.Now()))
 		})
 	}
 
@@ -324,8 +323,11 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			if hs == "unhealthy" {
 				webhooks.Fire("container.unhealthy", msg.Payload)
 				if mailer.TrackUnhealthy(cName) && mailer.ShouldAlert("container.unhealthy", cName) {
-					mailer.Notify("container.unhealthy", "Container Unhealthy",
-						fmt.Sprintf("Container <strong>%s</strong> is failing its health check.\n\nThe container's health status has changed to unhealthy. This typically means the health check command is returning a non-zero exit code.\n\nReview the container logs and health check configuration in the Lattice dashboard.", cName))
+					containerID := 0
+					if c, cErr := query.GetContainerByName(db.DB, cName); cErr == nil && c != nil {
+						containerID = c.ID
+					}
+					mailer.Notify(mailer.ContainerUnhealthyEmail(containerID, cName, time.Now()))
 				}
 			} else if hs == "healthy" && cName != "" {
 				mailer.ClearUnhealthy(cName)
@@ -462,8 +464,7 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 				workerCrashName = w.Name
 			}
 			if mailer.ShouldAlert("worker.crash", fmt.Sprintf("%d", session.WorkerID)) {
-				mailer.Notify("worker.crash", "Worker Crashed",
-					fmt.Sprintf("<strong>%s</strong> experienced an unrecoverable panic.\n\n<strong>Goroutine:</strong> %s\n<strong>Panic:</strong> %s\n\nThe runner process has crashed and will need to be restarted. If the runner is configured as a systemd service, it should restart automatically.", workerCrashName, goroutine, panicMsg))
+				mailer.Notify(mailer.WorkerCrashedEmail(session.WorkerID, workerCrashName, goroutine, panicMsg, time.Now()))
 			}
 
 		case socket.MsgListVolumesResponse:

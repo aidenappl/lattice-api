@@ -154,7 +154,7 @@ that carry runtime state or wire the hubs live in **package `main`** at the root
 | `cron/cron.go` | The control plane's one 5-field cron evaluator: `Matches`, `PreviousFires`, and `Validate` (same term parser; additionally rejects out-of-range values that would parse and never fire). Moved out of package `main` so automations can validate with it; `cron.go` at the root keeps `cronPreviousFires`/`cronMatches` as wrappers for the existing call sites. |
 | `automation_scheduler.go` | `databaseScheduler.StartAutomations` — schedule-triggered automations on the snapshot scheduler's loop (one scheduler, not two). |
 | `versions/versions.go` | Every 30 min, reads the newest `vX.Y.Z` tag for api/web/runner from GitHub's git smart-HTTP ref advertisement (`<repo>.git/info/refs`, what `git ls-remote` uses) — **not** `api.github.com`, whose 60 unauthenticated calls/hour/IP (shared with the workers) left "latest" blank. In-memory cache; a failed poll keeps the previous value. |
-| `mailer/` | `mailer.go` (provider switch, SMTP send, HTML template, config from `settings`), `courier.go` (Courier send through courier-go), `prefs.go` (notification prefs, cooldowns, grace timers, unhealthy thresholds). See *Alert email*. |
+| `mailer/` | `mailer.go` (provider switch, SMTP send, HTML template, config from `settings`), `emails.go` (one `Email` builder per alert and its Courier `generic` data), `courier.go` (Courier send through courier-go), `prefs.go` (notification prefs, cooldowns, grace timers, unhealthy thresholds). See *Alert email*. |
 | `bootstrap/admin.go` | First-run: creates the local admin user from `LATTICE_ADMIN_EMAIL`/`_PASSWORD` if no users exist. |
 | `tools/` | `password.tool.go` (bcrypt cost 12), `token.tool.go` (opaque token gen + SHA-256 hash-at-rest), `validate.go` (name/email/password/YAML-size validators; `ValidateExternalURL` SSRF guard — HTTPS-only, blocks private/reserved/CGNAT IPs, **fails closed** on DNS failure; `NewSafeHTTPClient` pins the dialer to public IPs at connect time to defeat DNS-rebinding). Outbound clients for user/admin-configured URLs (webhooks, registry) use `NewSafeHTTPClient`. |
 | `install/runner.sh` | Embedded (`//go:embed`) worker install script served at `GET /install/runner` — and the script `upgrade_runner` runs on every worker (the runner verifies it against `expected_hash`, which `HandleWorkerActions` computes live from these bytes, so editing it needs no hash update). It writes the runner's systemd unit in two places (upgrade path + fresh install); both depend on Docker via `Wants=` + `After=` + `PartOf=docker.service`, **never `Requires=`** — one failed Docker start job leaves a `Requires=` unit "Dependency failed" and never retried, which stranded trailblaze-prod-worker-1 offline for three days in Sep 2026. The upgrade path also rewrites an existing `Requires=` unit in place. It resolves the release tag with `git ls-remote --tags` (newest `vX.Y.Z`), **never `api.github.com`**: the REST API allows 60 unauthenticated calls/hour per IP, and workers sharing an egress IP got `curl: (22) 403` mid fleet-upgrade (Oct 2026), the upgrade silently doing nothing. Pinned by `routers/install_script_test.go`; must match lattice-runner's `cmd/setup.go` `serviceTemplate`. |
@@ -2253,8 +2253,21 @@ only to the SMTP path.
 | `LATTICE_COURIER_KEY` | — | The Courier app key (`crr_live_…`), Keyring **`LATTICE_COURIER_KEY`**, put in `/opt/lattice/.env` like the other secrets. Required for `courier`/`both` |
 | `COURIER_URL` | `https://courier.appleby.cloud` | Courier's API |
 | `COURIER_FROM` | `lattice@appleby.cloud` | From address on Courier mail: must be on a domain granted to the Courier app (appleby.cloud). The display name is `smtp.from_name`, else `Lattice` |
+| `LATTICE_WEB_URL` | `https://lattice.appleby.cloud` | The console alert email links to (buttons, footer). Anything not `https://` falls back to the default |
 
-`mailer/courier.go` uses `github.com/aidenappl/courier-go` (v0.1.0): one `/v1/send` per alert,
+**What an alert is.** Every alert is a `mailer.Email` from a builder in `mailer/emails.go`
+(`WorkerDisconnectedEmail`, `WorkerCrashedEmail`, `ContainerUnhealthyEmail`,
+`DeploymentTriggeredEmail`, `ContainerRecreatedEmail`, `DeploymentFailedEmail`,
+`DeploymentSucceededEmail`, `AutoDeployEmail`, `TestEmail`); call sites pass one to
+`mailer.Notify(e)` (gated by `e.Event`'s preferences) or `SendSync(e)`. A new alert gets a builder
+and a case in `emails_test.go`. Courier gets the org template `generic` with `e.Data()`: the
+appleby.cloud brand (logo `https://courier.appleby.cloud/email/lattice.png`, served by courier-web),
+title, preheader, intro, a Details section, the error or panic in its own section, one button to the
+exact console page, `hide_unsubscribe`, and a footer link to `/notifications`. Every dynamic value
+is HTML-escaped there (body and sections are raw HTML in the template). SMTP keeps the old text:
+each builder carries it as `Body`, rendered by `renderEmail`.
+
+`mailer/courier.go` uses `github.com/aidenappl/courier-go` (v0.1.0): one `/v1/send` per alert (`template: "generic"`, `data`),
 every recipient their own copy, tag `lattice-alert`. The client retries 429 (not a daily limit),
 5xx and network errors with one Idempotency-Key, so a retried send is never delivered twice.
 Courier answering **suppressed** (every recipient bounced or complained before) is final:

@@ -111,6 +111,8 @@ var (
 	// CourierFrom is the From address Courier mail uses: it must be on a
 	// domain granted to the Courier app (appleby.cloud).
 	CourierFrom = getEnv("COURIER_FROM", "lattice@appleby.cloud")
+	// WebURL is the Lattice console that alert email links to (https).
+	WebURL = getEnv("LATTICE_WEB_URL", "https://lattice.appleby.cloud")
 
 	// Monitor telemetry — all optional. Without MONITOR_INGEST_URL no event
 	// leaves the process and nothing else changes. Monitor runs as a Lattice

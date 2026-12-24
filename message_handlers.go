@@ -281,28 +281,14 @@ func handleDeploymentProgress(ctx context.Context, payload map[string]any) {
 			"deployment_id": int(deploymentID),
 			"message":       message,
 		})
-		stackLabel := fmt.Sprintf("Deployment #%d", int(deploymentID))
-		if dep, dErr := query.GetDeploymentByID(db.DB, int(deploymentID)); dErr == nil {
-			if s, sErr := query.GetStackByID(db.DB, dep.StackID); sErr == nil {
-				stackLabel = fmt.Sprintf("<strong>%s</strong> (Deployment #%d)", s.Name, int(deploymentID))
-			}
-		}
-		mailer.Notify("deployment.failed", "Deployment Failed",
-			fmt.Sprintf("%s has failed.\n\n<strong>Error:</strong> %s\n\nAny successfully updated containers have been rolled back to their previous state. Review the deployment logs in the Lattice dashboard for details.", stackLabel, message))
+		mailer.Notify(mailer.DeploymentFailedEmail(int(deploymentID), deploymentStackName(int(deploymentID)), message, time.Now()))
 	}
 	if status == "deployed" {
 		webhooks.Fire("deployment.success", map[string]any{
 			"deployment_id": int(deploymentID),
 			"message":       message,
 		})
-		stackLabel := fmt.Sprintf("Deployment #%d", int(deploymentID))
-		if dep, dErr := query.GetDeploymentByID(db.DB, int(deploymentID)); dErr == nil {
-			if s, sErr := query.GetStackByID(db.DB, dep.StackID); sErr == nil {
-				stackLabel = fmt.Sprintf("<strong>%s</strong> (Deployment #%d)", s.Name, int(deploymentID))
-			}
-		}
-		mailer.Notify("deployment.success", "Deployment Successful",
-			fmt.Sprintf("%s deployed successfully.\n\nAll containers have been updated and are running.", stackLabel))
+		mailer.Notify(mailer.DeploymentSucceededEmail(int(deploymentID), deploymentStackName(int(deploymentID)), time.Now()))
 	}
 
 	// Update deployment status if it's a terminal/state-change status
@@ -894,4 +880,15 @@ func writeWorkerLifecycleLogs(workerID int, event string, message string) {
 			logger.ErrorCtx(context.Background(), "worker", "failed to write lifecycle log for container", logger.F{"container_name": cName, "worker_id": workerID, "error": err})
 		}
 	}
+}
+
+// deploymentStackName is the deployment's stack name for alert email, or ""
+// when either can't be read.
+func deploymentStackName(deploymentID int) string {
+	if dep, err := query.GetDeploymentByID(db.DB, deploymentID); err == nil {
+		if s, err := query.GetStackByID(db.DB, dep.StackID); err == nil {
+			return s.Name
+		}
+	}
+	return ""
 }

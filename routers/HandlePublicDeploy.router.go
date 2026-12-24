@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aidenappl/lattice-api/db"
 	"github.com/aidenappl/lattice-api/logger"
@@ -305,9 +306,7 @@ func (h *DeployHandler) HandlePublicDeploy(w http.ResponseWriter, r *http.Reques
 
 	h.startDeploymentMonitor(r.Context(), deployment.ID, stack.ID, *stack.WorkerID, payload)
 
-	mailer.Notify("deployment.triggered", "Deployment Triggered",
-		fmt.Sprintf("Stack <strong>%s</strong> deployment triggered via deploy token <strong>%s</strong>.\n\nStrategy: %s\nContainers: %d",
-			stack.Name, dt.Name, stack.DeploymentStrategy, len(*containers)))
+	mailer.Notify(mailer.DeploymentTriggeredEmail(deployment.ID, stack.Name, "deploy token "+dt.Name, stack.DeploymentStrategy, len(*containers), time.Now()))
 
 	auditDetails := fmt.Sprintf("%s via deploy token %q", stack.Name, dt.Name)
 	if commit := r.URL.Query().Get("commit"); commit != "" {
@@ -355,9 +354,7 @@ func (h *DeployHandler) handleSingleContainerDeploy(w http.ResponseWriter, r *ht
 		"token":     dt.Name,
 	})
 
-	mailer.Notify("deployment.triggered", "Deployment Triggered",
-		fmt.Sprintf("Container <strong>%s</strong> in stack <strong>%s</strong> recreated via deploy token <strong>%s</strong>.",
-			containerName, stack.Name, dt.Name))
+	mailer.Notify(mailer.ContainerRecreatedEmail(stack.ID, stack.Name, containerName, dt.Name, time.Now()))
 
 	containerAuditDetails := fmt.Sprintf("%s/%s via deploy token %q", stack.Name, containerName, dt.Name)
 	if commit := r.URL.Query().Get("commit"); commit != "" {

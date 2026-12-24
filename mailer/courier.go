@@ -47,9 +47,10 @@ func client() *courier.Client {
 	return courierClient
 }
 
-// sendCourier submits one alert to Courier: every recipient gets their own
-// copy (Courier never shows one recipient to another).
-func sendCourier(ctx context.Context, cfg *SMTPConfig, subject, htmlBody string) error {
+// sendCourier submits one alert to Courier through the org template
+// `generic`, as structured data: every recipient gets their own copy
+// (Courier never shows one recipient to another).
+func sendCourier(ctx context.Context, cfg *SMTPConfig, e Email) error {
 	if env.LatticeCourierKey == "" {
 		return errors.New("courier: LATTICE_COURIER_KEY is not set")
 	}
@@ -61,8 +62,8 @@ func sendCourier(ctx context.Context, cfg *SMTPConfig, subject, htmlBody string)
 		From:     env.CourierFrom,
 		FromName: name,
 		To:       courier.To(splitRecipients(cfg.Recipients)...),
-		Subject:  subject,
-		HTML:     htmlBody,
+		Template: "generic",
+		Data:     e.Data(),
 		Tags:     []string{"lattice-alert"},
 	})
 	if err != nil {

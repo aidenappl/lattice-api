@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aidenappl/lattice-api/env"
 )
@@ -24,7 +25,7 @@ func TestProvider(t *testing.T) {
 }
 
 func TestDispatch(t *testing.T) {
-	defer func(p string, s func(*SMTPConfig, string, string) error, c func(context.Context, *SMTPConfig, string, string) error) {
+	defer func(p string, s func(*SMTPConfig, string, string) error, c func(context.Context, *SMTPConfig, Email) error) {
 		env.MailProvider, smtpSend, courierSend = p, s, c
 	}(env.MailProvider, smtpSend, courierSend)
 
@@ -46,15 +47,15 @@ func TestDispatch(t *testing.T) {
 	for _, c := range cases {
 		var s, co int
 		smtpSend = func(*SMTPConfig, string, string) error { s++; return c.smtpErr }
-		courierSend = func(context.Context, *SMTPConfig, string, string) error { co++; return c.courierErr }
+		courierSend = func(context.Context, *SMTPConfig, Email) error { co++; return c.courierErr }
 		env.MailProvider = c.provider
-		err := dispatch(context.Background(), cfg, "s", "<p>b</p>")
+		err := dispatch(context.Background(), cfg, TestEmail())
 		if (s > 0) != c.wantSMTP || (co > 0) != c.wantCourier || !errors.Is(err, c.wantErr) || (c.wantErr == nil && err != nil) {
 			t.Errorf("%s: smtp %d courier %d err %v", c.name, s, co, err)
 		}
 	}
 	env.MailProvider = "courier"
-	if err := dispatch(context.Background(), &SMTPConfig{Enabled: false, Recipients: "a@example.org"}, "s", "b"); err == nil {
+	if err := dispatch(context.Background(), &SMTPConfig{Enabled: false, Recipients: "a@example.org"}, TestEmail()); err == nil {
 		t.Error("disabled alerts sent")
 	}
 }
@@ -85,10 +86,10 @@ func TestSendCourier(t *testing.T) {
 	}
 
 	answer = ok
-	if err := sendCourier(context.Background(), cfg, "[Lattice] Deployment Failed", "<p>x</p>"); err != nil {
+	if err := sendCourier(context.Background(), cfg, DeploymentFailedEmail(7, "web", "boom", time.Unix(0, 0))); err != nil {
 		t.Fatal(err)
 	}
-	if got["from"] != "lattice@appleby.cloud" || got["subject"] != "[Lattice] Deployment Failed" || len(got["to"].([]any)) != 2 {
+	if got["from"] != "lattice@appleby.cloud" || got["template"] != "generic" || got["html"] != nil || got["data"].(map[string]any)["subject"] != "[Lattice] Deployment Failed" || len(got["to"].([]any)) != 2 {
 		t.Errorf("body %v", got)
 	}
 
@@ -97,7 +98,7 @@ func TestSendCourier(t *testing.T) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		_, _ = w.Write([]byte(`{"error":{"code":"suppressed","message":"every recipient is suppressed"}}`))
 	}
-	if err := sendCourier(context.Background(), cfg, "s", "b"); !errors.Is(err, ErrSuppressed) || calls.Load() != 1 {
+	if err := sendCourier(context.Background(), cfg, TestEmail()); !errors.Is(err, ErrSuppressed) || calls.Load() != 1 {
 		t.Errorf("suppressed: %v after %d calls", err, calls.Load())
 	}
 
@@ -109,12 +110,12 @@ func TestSendCourier(t *testing.T) {
 		}
 		ok(w, n)
 	}
-	if err := sendCourier(context.Background(), cfg, "s", "b"); err != nil || calls.Load() != 2 {
+	if err := sendCourier(context.Background(), cfg, TestEmail()); err != nil || calls.Load() != 2 {
 		t.Errorf("503 then ok: %v after %d calls", err, calls.Load())
 	}
 
 	env.LatticeCourierKey = ""
-	if err := sendCourier(context.Background(), cfg, "s", "b"); err == nil {
+	if err := sendCourier(context.Background(), cfg, TestEmail()); err == nil {
 		t.Error("sent without a key")
 	}
 }

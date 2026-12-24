@@ -2,7 +2,6 @@ package watcher
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -170,8 +169,7 @@ func poll(ctx context.Context) {
 						"tag":        currentTag,
 						"message":    "New image version detected. Use a deploy token to trigger deployment.",
 					})
-					mailer.Notify("image.auto_deploy_requested", "Auto-Deploy Triggered",
-						fmt.Sprintf("New image version detected for %s:%s in stack %q. Auto-deploy requested.", repo, currentTag, stack.Name))
+					mailer.Notify(mailer.AutoDeployEmail(stack.ID, stack.Name, c.Name, repo, currentTag, time.Now()))
 				}
 			}
 			lastKnownDigests[cacheKey] = digest
