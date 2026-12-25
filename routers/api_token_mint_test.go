@@ -41,6 +41,11 @@ func TestAPITokenMintSelfEscalation(t *testing.T) {
 		{"token mints plain read", "editor", middleware.AuthMethodAPIToken, nil, sp("read"), false},
 		{"token mints write,admin", "admin", middleware.AuthMethodAPIToken, sp("write"), sp("write,admin"), false},
 		{"token mints unrestricted", "editor", middleware.AuthMethodAPIToken, nil, nil, false},
+		// APL-1232: db:query is minted like the other resource scopes.
+		{"nil-scope token mints db:query", "admin", middleware.AuthMethodAPIToken, nil, sp("write,db:query"), true},
+		{"db:query token mints db:query", "admin", middleware.AuthMethodAPIToken, sp("db:query"), sp("db:query"), true},
+		{"session admin mints db:query", "admin", middleware.AuthMethodSSO, nil, sp("read,db:query"), false},
+		{"session editor mints db:query", "editor", middleware.AuthMethodJWTCookie, nil, sp("db:query"), true},
 	}
 	for _, c := range cases {
 		status, _ := apiTokenMintAllowed(mintReq(c.role, c.method, c.callerScopes), c.minted)

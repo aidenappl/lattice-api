@@ -276,6 +276,12 @@ func WorkerTokenAuthWithID(r *http.Request) (int, int, bool) {
 //
 // The nil-scope exception does NOT extend to VMs: a nil, read, write or
 // admin token may read VMs but never plan, create, change or destroy one.
+//
+//	db:query        — POST /admin/database-instances/{id}/query (APL-1232).
+//	                  Every token with explicit scopes needs it there, write
+//	                  and admin included (RequireDBQueryScope); a nil-scope
+//	                  token keeps access. With read (or alone) it grants that
+//	                  one POST. RequireAdmin still applies to the owner.
 const (
 	ScopeRead          = "read"
 	ScopeWrite         = "write"
@@ -285,6 +291,7 @@ const (
 	ScopeVMsPlan       = "vms:plan"
 	ScopeVMsCreate     = "vms:create"
 	ScopeVMsDestroyOwn = "vms:destroy:own"
+	ScopeDBQuery       = "db:query"
 )
 
 // VM operations a token scope is checked against.
@@ -373,6 +380,37 @@ func RequireVMScope(op string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// RequireDBQueryScope gates the managed-database query route (APL-1232): an
+// API token with explicit scopes needs db:query, whatever else it holds
+// (write and admin included), because the route reads every managed
+// database, credential columns included. Nil-scope (legacy, unrestricted)
+// tokens and people pass through; RequireAdmin wraps it either way.
+// Refusal: 403, error_code 4101, data {code: scope_missing, needed: db:query}.
+func RequireDBQueryScope(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if scopes, isToken := GetAPITokenScopesFromContext(r.Context()); isToken {
+			if has := scopeSet(scopes); len(has) > 0 && !has[ScopeDBQuery] {
+				logger.EventCtx(r.Context(), logger.LevelWarn, "db.query.denied", "database", "database query denied",
+					logger.F{"code": "scope_missing", "needed": ScopeDBQuery})
+				responder.SendErrorWithData(w, http.StatusForbidden, "api token lacks the "+ScopeDBQuery+" scope", 4101,
+					map[string]any{"code": "scope_missing", "needed": ScopeDBQuery})
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+// isDBQueryPath reports whether path is /admin/database-instances/{id}/query.
+func isDBQueryPath(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/admin/database-instances/")
+	if !ok {
+		return false
+	}
+	id, ok := strings.CutSuffix(rest, "/query")
+	return ok && id != "" && !strings.Contains(id, "/")
+}
+
 func isSafeMethod(m string) bool {
 	switch m {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -388,7 +426,7 @@ func isSafeMethod(m string) bool {
 //
 // /admin/vms paths are deferred to RequireVMScope on each route, which
 // answers with a structured scope_missing. Tokens holding only resource
-// scopes (servers:*, vms:*) reach only their own surface.
+// scopes (servers:*, vms:*, db:query) reach only their own surface.
 func apiTokenScopeAllows(scopes *string, method, path string) bool {
 	if path == "/admin/vms" || strings.HasPrefix(path, "/admin/vms/") {
 		return true
@@ -398,7 +436,9 @@ func apiTokenScopeAllows(scopes *string, method, path string) bool {
 		return true // unrestricted (legacy token), or write/admin
 	}
 	if !isSafeMethod(method) {
-		return false
+		// db:query grants its one POST to a read (or db:query-only) token;
+		// RequireDBQueryScope and RequireAdmin still decide on the route.
+		return has[ScopeDBQuery] && method == http.MethodPost && isDBQueryPath(path)
 	}
 	if has[ScopeRead] {
 		return true
@@ -429,7 +469,7 @@ func NormalizeApiTokenScopes(scopes *string) (*string, bool) {
 			continue
 		}
 		switch v {
-		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn:
+		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn, ScopeDBQuery:
 		default:
 			return nil, false
 		}
