@@ -487,11 +487,14 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 			})
 
 		case socket.MsgExecOutput:
-			adminHub.BroadcastJSON(map[string]any{
+			// A shell's output is the shell: only sessions that may run one
+			// get it (APL-1232), so a viewer or a token without
+			// containers:exec can't watch someone else's.
+			adminHub.BroadcastJSONWhere(map[string]any{
 				"type":      "exec_output",
 				"worker_id": session.WorkerID,
 				"payload":   msg.Payload,
-			})
+			}, mayExec)
 
 		// ── Database management responses ─────────────────────────────────
 		case socket.MsgDbStatus:
@@ -703,6 +706,49 @@ func configureWorkerHandler(wh *socket.WorkerHandler, adminHub *socket.AdminHub,
 	}
 }
 
+// execRefusal says why a session may not relay a container shell, or "" when
+// it may. Exec is effectively RCE: editor+ only (the role captured from the
+// user at connect), and an API token with explicit scopes also needs
+// containers:exec, whatever else it holds (APL-1232). Nil-scope tokens and
+// people keep the role check alone.
+func execRefusal(s *socket.AdminSession) string {
+	if s.Role != "admin" && s.Role != "editor" {
+		return "role"
+	}
+	if s.APIToken && !middleware.TokenScopeAllows(s.Scopes, middleware.ScopeContainersExec) {
+		return "scope_missing"
+	}
+	return ""
+}
+
+func mayExec(s *socket.AdminSession) bool { return execRefusal(s) == "" }
+
+// refuseExec drops an exec message the session may not send, with a warn log
+// (exec.denied for a missing scope). An exec_start refused for its scope gets
+// an exec_output error back for its command_id, which the web terminal shows.
+func refuseExec(session *socket.AdminSession, msg socket.IncomingMessage, workerID int) bool {
+	switch execRefusal(session) {
+	case "":
+		return false
+	case "role":
+		logger.WarnCtx(context.Background(), "socket", "rejected exec relay for insufficient role", logger.F{"session_id": session.ID, "role": session.Role, "type": msg.Type})
+	default:
+		logger.EventCtx(context.Background(), logger.LevelWarn, "exec.denied", "socket", "exec relay denied",
+			logger.F{"code": "scope_missing", "needed": middleware.ScopeContainersExec, "session_id": session.ID, "type": msg.Type})
+		if msg.Type == socket.MsgExecStart {
+			session.SendJSON(map[string]any{
+				"type":      "exec_output",
+				"worker_id": workerID,
+				"payload": map[string]any{
+					"command_id": msg.CommandID, "code": "scope_missing", "needed": middleware.ScopeContainersExec,
+					"error": "api token lacks the " + middleware.ScopeContainersExec + " scope",
+				},
+			})
+		}
+	}
+	return true
+}
+
 // configureAdminHandler sets up authentication and message handling
 // for the admin WebSocket handler.
 func configureAdminHandler(ah *socket.AdminHandler, workerHub *socket.WorkerHub) {
@@ -716,6 +762,9 @@ func configureAdminHandler(ah *socket.AdminHandler, workerHub *socket.WorkerHub)
 			return nil, false
 		}
 		return user, true
+	}
+	ah.TokenScopesFunc = func(r *http.Request) (string, bool) {
+		return middleware.GetAPITokenScopesFromContext(r.Context())
 	}
 
 	ah.OnMessage = func(session *socket.AdminSession, msg socket.IncomingMessage) {
@@ -745,15 +794,11 @@ func configureAdminHandler(ah *socket.AdminHandler, workerHub *socket.WorkerHub)
 			}
 
 		case socket.MsgExecStart, socket.MsgExecInput, socket.MsgExecResize, socket.MsgExecClose:
-			// Exec relays a container shell to a worker — this is effectively RCE.
-			// Gate it to editor+ (reject viewer/pending). The session role is
-			// captured from the authenticated user at connect time.
-			if session.Role != "admin" && session.Role != "editor" {
-				logger.WarnCtx(context.Background(), "socket", "rejected exec relay for insufficient role", logger.F{"session_id": session.ID, "role": session.Role, "type": msg.Type})
-				return
-			}
 			workerIDFloat, _ := msg.Payload["worker_id"].(float64)
 			workerID := int(workerIDFloat)
+			if refuseExec(session, msg, workerID) {
+				return
+			}
 			if workerID == 0 {
 				return
 			}

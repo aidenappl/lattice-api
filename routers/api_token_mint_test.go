@@ -46,6 +46,10 @@ func TestAPITokenMintSelfEscalation(t *testing.T) {
 		{"db:query token mints db:query", "admin", middleware.AuthMethodAPIToken, sp("db:query"), sp("db:query"), true},
 		{"session admin mints db:query", "admin", middleware.AuthMethodSSO, nil, sp("read,db:query"), false},
 		{"session editor mints db:query", "editor", middleware.AuthMethodJWTCookie, nil, sp("db:query"), true},
+		{"token mints db:credentials", "admin", middleware.AuthMethodAPIToken, sp("write,db:credentials"), sp("write,db:credentials"), true},
+		{"session admin mints db:credentials", "admin", middleware.AuthMethodSSO, nil, sp("read,db:credentials"), false},
+		{"token mints containers:exec", "admin", middleware.AuthMethodAPIToken, nil, sp("write,containers:exec"), true},
+		{"session admin mints containers:exec", "admin", middleware.AuthMethodJWTCookie, nil, sp("write,containers:exec"), false},
 	}
 	for _, c := range cases {
 		status, _ := apiTokenMintAllowed(mintReq(c.role, c.method, c.callerScopes), c.minted)
