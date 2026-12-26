@@ -97,6 +97,11 @@ func (s *AdminSession) SendJSON(v any) bool {
 		return false
 	}
 	select {
+	case <-s.done: // closing: never queue, even with room
+		return false
+	default:
+	}
+	select {
 	case s.Send <- b:
 		return true
 	case <-s.done:

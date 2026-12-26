@@ -532,6 +532,8 @@ token it cannot verify.
    | `vms:create` | `vms:plan` + create, and start/stop/resize/retry/destroy of VMs **this token** created |
    | `vms:destroy:own` | `vms:read` + destroy VMs this token created (never with stacks) |
    | `db:query` | `POST /admin/database-instances/{id}/query`, which **every** token with explicit scopes needs (APL-1232) |
+   | `db:credentials` | the database password routes (`GET …/credentials`, `POST …/reveal`, `POST …/console`), which **every** token with explicit scopes needs; grants no method of its own (APL-1232) |
+   | `containers:exec` | container shells over `/ws/admin` (the exec relay), which **every** token with explicit scopes needs; grants no method of its own (APL-1232) |
 
    ⚠️ **The nil-scope exception stops at VMs.** A nil/empty, `read`, `write` or `admin` token may
    read VMs but never plan, create, change or destroy one: those need the explicit `vms:*` scope.
@@ -553,12 +555,34 @@ token it cannot verify.
    2026-12-25: hosted agents' scoped admin token read every managed database through it; hosts get
    it back with a read-only user and hidden columns (APL-1228).
 
+   ⚠️ **Database passwords need `db:credentials`, container shells `containers:exec` (APL-1232).**
+   The same rule as `db:query` (`middleware.TokenScopeAllows`: a nil/empty set or one naming the
+   scope), for the other surfaces a scoped token used to reach through `write`/`admin`, or
+   through `read` on the `/ws/admin` GET upgrade:
+   - **`db:credentials`** on `GET /database-instances/{id}/credentials` (root and app),
+     `POST …/reveal` and `POST …/console` (its argv carries the password), each
+     `RequireAdmin`/`RequireEditor(RequireTokenScope(ScopeDBCredentials, …))` (pinned by
+     `TestVMRoutesAreScopeGated`). Refusal: `403`, `error_code 4101`, `data {code:
+     "scope_missing", needed: "db:credentials"}`, event `db.credentials.denied`. Unlike `db:query`
+     it does **not** widen DualAuth's method gate: a `read,db:credentials` token can GET
+     `…/credentials` but stays refused on the two POSTs.
+   - **`containers:exec`** on the exec relay. `AdminHandler.TokenScopesFunc` records whether an
+     API token opened the socket, and its scopes, on the `AdminSession` (`APIToken`, `Scopes`)
+     at connect, beside `Role`. `execRefusal` (`ws_dispatch.go`) refuses `exec_start` /
+     `exec_input` / `exec_resize` / `exec_close` for a viewer (as before) and for a token whose
+     explicit scopes lack `containers:exec`: warn event `exec.denied` (`code: scope_missing`),
+     and a refused `exec_start` gets an `exec_output` `{command_id, error, code, needed}` back on
+     that session only, which the web terminal prints. `exec_output` from workers goes only to
+     sessions that may exec (`AdminHub.BroadcastJSONWhere(…, mayExec)`), so a viewer or a token
+     without the scope can't watch someone else's shell. A `containers:exec` token still needs
+     `read` or `write` to pass DualAuth on the `/ws/admin` upgrade.
+
    **No self-escalation through minting.** `POST /admin/api-tokens` stays `RequireEditor` for
    plain `read`/`write`/`admin`/unrestricted tokens (lattice-mcp's `lattice_create_api_token`
-   uses it with a token), but a token carrying **any** `servers:*`, `vms:*` or `db:query` scope
-   can only be minted by an **admin signed in by browser session** (`apiTokenMintAllowed`: any
-   scope with a `:`; otherwise `403`, `error_code 4031`), so no API token, of any scope, can mint
-   itself VM or database-query access. Scopes of an
+   uses it with a token), but a token carrying **any** `servers:*`, `vms:*`, `db:*` or
+   `containers:exec` scope can only be minted by an **admin signed in by browser session**
+   (`apiTokenMintAllowed`: any scope with a `:`; otherwise `403`, `error_code 4031`), so no API
+   token, of any scope, can mint itself VM, database-query, credential or shell access. Scopes of an
    existing token cannot be changed (there is no route for it); if one is ever added, gate it the
    same way.
 
@@ -693,7 +717,10 @@ Two independent hubs, both created in `initApp()`:
   `Envelope` into the session's buffered `Send` channel (returns `ErrWorkerNotConnected` /
   `ErrSendQueueFull` — every deploy path checks `IsConnected` before claiming a stack).
 - **AdminHub** (`socket/admin.go`) — `map[string]*AdminSession`, cap `MaxAdminSessions = 50`.
-  `BroadcastJSON` fans an event out to every connected dashboard. Sessions can `subscribe` /
+  `BroadcastJSON` fans an event out to every connected dashboard; `BroadcastJSONWhere` only to
+  the sessions a filter accepts (exec output: `mayExec`), and `AdminSession.SendJSON` to one
+  session. Each session carries `Role`, and `APIToken`/`Scopes` when a token opened it
+  (APL-1232). Sessions can `subscribe` /
   `unsubscribe` to topics (e.g. `worker:3`); `BroadcastFiltered` respects them, and a session
   with no subscriptions receives everything.
 
@@ -753,7 +780,7 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 | **API → worker** | `connected`, `deploy`, `start`, `stop`, `kill`, `restart`, `pause`, `unpause`, `remove`, `recreate`, `pull_image`, `reboot_os`, `upgrade_runner`, `stop_all`, `start_all`, `list_volumes`, `create_volume`, `remove_volume`, `list_networks`, `create_network`, `remove_network`, `force_remove`, `deployment_ping`, `token_rotate` (only to runners whose
 `registration.capabilities` lists `token_rotate`; APL-930), exec (`exec_start`/`exec_input`/`exec_resize`/`exec_close`), db (`db_create`/`db_start`/`db_stop`/`db_restart`/`db_remove`/`db_snapshot`/`db_restore`/`db_update_schedule`/`db_delete_snapshot_file`/`db_sync_request`/`backup_dest_test`) |
 | **worker → API** | `heartbeat`, `registration`, `container_status`, `container_health_status`, `container_sync`, `container_inventory`, `container_logs`, `deployment_progress`, `deployment_status`, `lifecycle_log`, `worker_action_status`, `worker_shutdown`, `worker_crash`, `token_rotated` (reply to `token_rotate`: `{request_id, ok, error?}`), `worker_updates` (apt report → `server_updates`/`server_update_status` by `worker_id`, APL-925), `list_volumes_response`, `list_networks_response`, `exec_output`, db responses (`db_status`/`db_health_status`/`db_snapshot_status`/`db_restore_status`/`db_delete_snapshot_result`/`db_schedule_status`/`db_sync`/`backup_dest_test_result`) |
-| **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker) |
+| **admin client → API** | `subscribe`, `unsubscribe`, and the exec messages (relayed straight through to the target worker for an editor+ session whose token, if any, allows `containers:exec`; see *Auth model*) |
 
 ### Servers and the host protocol (APL-921 / APL-923)
 
@@ -1894,8 +1921,8 @@ automations are explicit actions and are not blocked.
 | GET / POST | `/database-instances` | `HandleListDatabaseInstances` / `DatabaseHandler.HandleCreateDatabaseInstance` `[E]` |
 | GET / PUT / DELETE | `/database-instances/{id}` | `HandleGetDatabaseInstance` / `DatabaseHandler.HandleUpdateDatabaseInstance` `[E]` / `HandleDeleteDatabaseInstance` `[E]` (destroys container **and data volume**, async; `409` if the worker is offline unless `?force=true`) |
 | POST | `/database-instances/{id}/{start,stop,restart,remove}` | `DatabaseHandler.HandleDatabaseAction` `[E]` (action derived from the last path segment; `remove` is container-only — the volume survives) |
-| GET | `/database-instances/{id}/credentials` | `DatabaseHandler.HandleGetDatabaseCredentials` `[A]` (**deprecated** — returns root from a plain GET; use `/reveal`) |
-| POST | `/database-instances/{id}/reveal` | `DatabaseHandler.HandleRevealDatabaseCredentials` `[A]` (audited; root only when `include_root` is set) |
+| GET | `/database-instances/{id}/credentials` | `DatabaseHandler.HandleGetDatabaseCredentials` `[A]` (**deprecated** — returns root from a plain GET; use `/reveal`; a scoped API token needs `db:credentials`) |
+| POST | `/database-instances/{id}/reveal` | `DatabaseHandler.HandleRevealDatabaseCredentials` `[A]` (audited; root only when `include_root` is set; a scoped API token needs `db:credentials`) |
 | GET | `/database-instances/{id}/connection` | `DatabaseHandler.HandleGetDatabaseConnection` (host/port/database/username — no secrets) |
 | GET | `/database-instances/{id}/events` | `HandleListDatabaseInstanceEvents` (lifecycle history) |
 | GET | `/database-instances/{id}/logs` | `HandleGetDatabaseInstanceLogs` (container stdout/stderr, resolved by container name) |
@@ -1904,7 +1931,7 @@ automations are explicit actions and are not blocked.
 | GET | `/database-instances/{id}/runs` | `HandleGetDatabaseInstanceRuns` (scheduled attempts, including skipped slots and their reason) |
 | GET | `/database-instances/{id}/metrics` | `HandleGetDatabaseInstanceMetrics` (CPU/memory samples, addressed by worker+container name — the rows exist with `container_id NULL` and had no reader) |
 | POST | `/database-instances/{id}/query` | `HandleQueryDatabase` `[A]` (one read-only statement as the app user; audited; a scoped API token needs `db:query`, `RequireDBQueryScope`) |
-| POST | `/database-instances/{id}/console` | `DatabaseHandler.HandleOpenDatabaseConsole` `[E]` (authorises an exec session; returns the SQL client argv) |
+| POST | `/database-instances/{id}/console` | `DatabaseHandler.HandleOpenDatabaseConsole` `[E]` (authorises an exec session; returns the SQL client argv; a scoped API token needs `db:credentials`) |
 | GET | `/workers/{id}/port-availability` | `HandleGetWorkerPortAvailability` (claimed host ports + a free suggestion; pass `?port=` to check one) |
 | GET / POST | `/database-instances/{id}/snapshots` | `HandleListSnapshots` / `DatabaseHandler.HandleCreateSnapshot` `[E]` |
 | POST | `/database-instances/{id}/restore` | `DatabaseHandler.HandleRestoreSnapshot` `[E]` |
@@ -1988,7 +2015,7 @@ Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSR
 |--------|------|---------|
 | GET | `/ws/worker` | `WorkerHandler` (`X-Worker-Token` / `?token=`) |
 | GET | `/ws/host` | `HostHandler` (`X-Host-Token` / `?token=` on the upgrade), see *Servers and the host protocol* |
-| GET | `/ws/admin` | `AdminHandler` wrapped in `DualAuthMiddleware` → `RejectPending`; the socket `AuthFunc` also rejects `pending`. The exec relay (`exec_start`/`exec_input`/`exec_resize`/`exec_close`) is gated to **editor+** using the role captured onto the `AdminSession` at connect — a `viewer` cannot open a container shell. |
+| GET | `/ws/admin` | `AdminHandler` wrapped in `DualAuthMiddleware` → `RejectPending`; the socket `AuthFunc` also rejects `pending`. The exec relay (`exec_start`/`exec_input`/`exec_resize`/`exec_close`) is gated to **editor+** using the role captured onto the `AdminSession` at connect — a `viewer` cannot open a container shell — and, on a socket an API token with explicit scopes opened, to tokens holding `containers:exec` (APL-1232); `exec_output` reaches only sessions that may exec. |
 
 ---
 
