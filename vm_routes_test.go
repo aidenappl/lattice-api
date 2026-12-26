@@ -40,6 +40,10 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 			}
 		}
 	}
+	// APL-1232: the managed-database query route needs db:query on scoped tokens, behind RequireAdmin.
+	if !strings.Contains(string(src), "middleware.RequireAdmin(middleware.RequireDBQueryScope(routers.HandleQueryDatabase))") {
+		t.Error("the database query route is not wrapped in RequireAdmin(RequireDBQueryScope(...))")
+	}
 	if patch != 8 {
 		t.Errorf("found %d patch/rearm/agent-update/image-build routes, want 8", patch)
 	}

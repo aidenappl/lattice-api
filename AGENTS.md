@@ -531,6 +531,7 @@ token it cannot verify.
    | `vms:plan` | `vms:read` + `POST /admin/vms/plan` |
    | `vms:create` | `vms:plan` + create, and start/stop/resize/retry/destroy of VMs **this token** created |
    | `vms:destroy:own` | `vms:read` + destroy VMs this token created (never with stacks) |
+   | `db:query` | `POST /admin/database-instances/{id}/query`, which **every** token with explicit scopes needs (APL-1232) |
 
    ⚠️ **The nil-scope exception stops at VMs.** A nil/empty, `read`, `write` or `admin` token may
    read VMs but never plan, create, change or destroy one: those need the explicit `vms:*` scope.
@@ -540,11 +541,24 @@ token it cannot verify.
    resource scopes reaches nothing outside them. The agent guard (*Agent controls* below)
    re-checks the scope.
 
+   ⚠️ **The database query route needs `db:query` (APL-1232).** It reads every managed database
+   as the app user, credential columns included, so a token with **explicit** scopes needs
+   `db:query` there, whatever else it holds: `write`, `admin` or `read` alone gets `403`,
+   `error_code 4101`, `data {code: "scope_missing", needed: "db:query"}` (Monitor event
+   `db.query.denied`). The route is `RequireAdmin(RequireDBQueryScope(…))`
+   (`TestVMRoutesAreScopeGated` pins it), so the token's owner must still be an admin. A
+   **nil/empty** scope token keeps access (the legacy unrestricted tokens: Aiden's machines,
+   Sites), and people signed in by session are not scope-checked. `db:query` with `read`, or alone,
+   passes DualAuth's method gate for that one POST and nothing else. Aiden closed this on
+   2026-12-25: hosted agents' scoped admin token read every managed database through it; hosts get
+   it back with a read-only user and hidden columns (APL-1228).
+
    **No self-escalation through minting.** `POST /admin/api-tokens` stays `RequireEditor` for
    plain `read`/`write`/`admin`/unrestricted tokens (lattice-mcp's `lattice_create_api_token`
-   uses it with a token), but a token carrying **any** `servers:*` or `vms:*` scope can only be
-   minted by an **admin signed in by browser session** (`apiTokenMintAllowed`; otherwise `403`,
-   `error_code 4031`), so no API token, of any scope, can mint itself VM access. Scopes of an
+   uses it with a token), but a token carrying **any** `servers:*`, `vms:*` or `db:query` scope
+   can only be minted by an **admin signed in by browser session** (`apiTokenMintAllowed`: any
+   scope with a `:`; otherwise `403`, `error_code 4031`), so no API token, of any scope, can mint
+   itself VM or database-query access. Scopes of an
    existing token cannot be changed (there is no route for it); if one is ever added, gate it the
    same way.
 
@@ -1509,7 +1523,8 @@ generated ones — a mismatch nothing surfaces until a connection is attempted.
 as a `reveal` event, and root-only on explicit request. `GET .../credentials` is deprecated and
 returns root from a plain GET; it is kept only for existing clients.
 
-**Read-only queries** — `POST /database-instances/{id}/query` `[A]` takes `{sql, params?, database?,
+**Read-only queries** — `POST /database-instances/{id}/query` `[A]`, and `db:query` on a token with
+explicit scopes (APL-1232, see *Auth model*), takes `{sql, params?, database?,
 limit?, timeout_seconds?}` and answers `{columns, rows, row_count, truncated, duration_ms}`. It is
 how agents read a managed database (`lattice_query_database` in lattice-mcp) without the
 credentials leaving the control plane. `dbquery` connects from the API host to the worker's
@@ -1888,7 +1903,7 @@ automations are explicit actions and are not blocked.
 | GET | `/database-instances/{id}/backup-posture` | `HandleGetDatabaseBackupPosture` (3-2-1 axes, detail and warnings) |
 | GET | `/database-instances/{id}/runs` | `HandleGetDatabaseInstanceRuns` (scheduled attempts, including skipped slots and their reason) |
 | GET | `/database-instances/{id}/metrics` | `HandleGetDatabaseInstanceMetrics` (CPU/memory samples, addressed by worker+container name — the rows exist with `container_id NULL` and had no reader) |
-| POST | `/database-instances/{id}/query` | `HandleQueryDatabase` `[A]` (one read-only statement as the app user; audited) |
+| POST | `/database-instances/{id}/query` | `HandleQueryDatabase` `[A]` (one read-only statement as the app user; audited; a scoped API token needs `db:query`, `RequireDBQueryScope`) |
 | POST | `/database-instances/{id}/console` | `DatabaseHandler.HandleOpenDatabaseConsole` `[E]` (authorises an exec session; returns the SQL client argv) |
 | GET | `/workers/{id}/port-availability` | `HandleGetWorkerPortAvailability` (claimed host ports + a free suggestion; pass `?port=` to check one) |
 | GET / POST | `/database-instances/{id}/snapshots` | `HandleListSnapshots` / `DatabaseHandler.HandleCreateSnapshot` `[E]` |

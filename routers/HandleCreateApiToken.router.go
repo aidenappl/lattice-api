@@ -104,9 +104,9 @@ func HandleCreateApiToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // apiTokenMintAllowed stops self-escalation (APL-929): a token carrying any
-// resource scope (servers:*, vms:*) may only be minted by an admin signed in
-// by browser session, never through an API token, so no agent can mint
-// itself VM access. Plain read/write/admin tokens mint as before (editor+,
+// resource scope (servers:*, vms:*, and db:query since APL-1232) may only be
+// minted by an admin signed in by browser session, never through an API
+// token, so no agent can mint itself VM or database-query access. Plain read/write/admin tokens mint as before (editor+,
 // any credential: lattice-mcp's lattice_create_api_token relies on it).
 // Returns 0 when allowed, else the status and message (error_code 4031).
 func apiTokenMintAllowed(r *http.Request, scopes *string) (int, string) {
@@ -114,10 +114,10 @@ func apiTokenMintAllowed(r *http.Request, scopes *string) (int, string) {
 		return 0, ""
 	}
 	if !middleware.IsSessionAuth(r.Context()) {
-		return http.StatusForbidden, "tokens with servers:* or vms:* scopes require a signed-in admin"
+		return http.StatusForbidden, "tokens with servers:*, vms:* or db:query scopes require a signed-in admin"
 	}
 	if u, ok := middleware.GetUserFromContext(r.Context()); !ok || u == nil || u.Role != "admin" {
-		return http.StatusForbidden, "tokens with servers:* or vms:* scopes require a signed-in admin"
+		return http.StatusForbidden, "tokens with servers:*, vms:* or db:query scopes require a signed-in admin"
 	}
 	return 0, ""
 }
