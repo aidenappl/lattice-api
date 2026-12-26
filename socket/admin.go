@@ -27,6 +27,13 @@ type AdminSession struct {
 	// ("admin", "editor", "viewer"). Used to gate privileged relays (exec).
 	Role string
 
+	// APIToken is set when a long-lived API token (not a person's session)
+	// authenticated the socket, and Scopes holds that token's scopes ("" for
+	// a nil-scope, unrestricted token). Captured at connect, like Role: the
+	// exec relay needs containers:exec on a scoped token (APL-1232).
+	APIToken bool
+	Scopes   string
+
 	cancel context.CancelFunc
 	once   sync.Once
 	// done is closed exactly once in Close(). Senders select on it so they
@@ -79,6 +86,29 @@ func (s *AdminSession) matchesTopic(topics []string) bool {
 		}
 	}
 	return false
+}
+
+// SendJSON queues v for this session only, without blocking; it reports
+// whether it was queued (false when the session is closing or its queue is
+// full).
+func (s *AdminSession) SendJSON(v any) bool {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	select {
+	case <-s.done: // closing: never queue, even with room
+		return false
+	default:
+	}
+	select {
+	case s.Send <- b:
+		return true
+	case <-s.done:
+		return false
+	default:
+		return false
+	}
 }
 
 func (s *AdminSession) Close() {
@@ -162,6 +192,29 @@ func (h *AdminHub) BroadcastJSON(v any) {
 	h.Broadcast(b)
 }
 
+// BroadcastJSONWhere marshals v and sends it to every session keep accepts
+// (exec output goes only to sessions that may run a shell, APL-1232).
+func (h *AdminHub) BroadcastJSONWhere(v any, keep func(*AdminSession) bool) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		logger.ErrorCtx(context.Background(), "socket", "failed to marshal admin broadcast", logger.F{"error": err})
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, session := range h.sessions {
+		if !keep(session) {
+			continue
+		}
+		select {
+		case session.Send <- b:
+		case <-session.done:
+		default:
+			logger.WarnCtx(context.Background(), "socket", "admin broadcast queue full", logger.F{"session_id": session.ID, "message_type": messageType(b)})
+		}
+	}
+}
+
 // BroadcastFiltered sends a message only to sessions subscribed to at least
 // one of the given topics. Sessions with no subscriptions receive everything.
 func (h *AdminHub) BroadcastFiltered(payload []byte, topics []string) {
@@ -201,6 +254,10 @@ type AdminHandler struct {
 	// AuthFunc validates the request and returns the authenticated user.
 	// If nil, all connections are rejected.
 	AuthFunc func(r *http.Request) (*structs.User, bool)
+
+	// TokenScopesFunc, when set, reports whether an API token authenticated
+	// the request and its scopes; ServeHTTP records them on the session.
+	TokenScopesFunc func(r *http.Request) (scopes string, isToken bool)
 }
 
 func NewAdminHandler(hub *AdminHub) *AdminHandler {
@@ -251,6 +308,9 @@ func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Role:        user.Role,
 		cancel:      cancel,
 		done:        make(chan struct{}),
+	}
+	if h.TokenScopesFunc != nil {
+		session.Scopes, session.APIToken = h.TokenScopesFunc(r)
 	}
 
 	if err := h.Hub.Register(session); err != nil {

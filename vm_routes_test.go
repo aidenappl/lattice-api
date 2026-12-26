@@ -44,6 +44,23 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 	if !strings.Contains(string(src), "middleware.RequireAdmin(middleware.RequireDBQueryScope(routers.HandleQueryDatabase))") {
 		t.Error("the database query route is not wrapped in RequireAdmin(RequireDBQueryScope(...))")
 	}
+	// APL-1232: the routes returning a database password need db:credentials on scoped tokens.
+	for _, want := range []string{
+		"middleware.RequireAdmin(middleware.RequireTokenScope(middleware.ScopeDBCredentials, app.databaseHandler.HandleGetDatabaseCredentials))",
+		"middleware.RequireAdmin(middleware.RequireTokenScope(middleware.ScopeDBCredentials, app.databaseHandler.HandleRevealDatabaseCredentials))",
+		"middleware.RequireEditor(middleware.RequireTokenScope(middleware.ScopeDBCredentials, app.databaseHandler.HandleOpenDatabaseConsole))",
+	} {
+		if !strings.Contains(string(src), want) {
+			t.Errorf("not wired: %s", want)
+		}
+	}
+	for _, line := range strings.Split(string(src), "\n") {
+		for _, h := range []string{"HandleGetDatabaseCredentials", "HandleRevealDatabaseCredentials", "HandleOpenDatabaseConsole"} {
+			if strings.Contains(line, "."+h+")") && !strings.Contains(line, "middleware.ScopeDBCredentials") {
+				t.Errorf("%s without db:credentials: %s", h, strings.TrimSpace(line))
+			}
+		}
+	}
 	if patch != 8 {
 		t.Errorf("found %d patch/rearm/agent-update/image-build routes, want 8", patch)
 	}

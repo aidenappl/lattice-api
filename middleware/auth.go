@@ -282,16 +282,31 @@ func WorkerTokenAuthWithID(r *http.Request) (int, int, bool) {
 //	                  and admin included (RequireDBQueryScope); a nil-scope
 //	                  token keeps access. With read (or alone) it grants that
 //	                  one POST. RequireAdmin still applies to the owner.
+//	db:credentials  — the routes that return a database instance's passwords:
+//	                  GET …/credentials, POST …/reveal and POST …/console
+//	                  (its argv carries the password). Every token with
+//	                  explicit scopes needs it there (RequireTokenScope). It
+//	                  does NOT widen the method gate: a read token stays
+//	                  refused on the two POSTs.
+//	containers:exec — container shells over /ws/admin (exec_start/input/
+//	                  resize/close). Every token with explicit scopes needs
+//	                  it; the session's role check (editor+) still applies.
+//
+// These three (APL-1232) close surfaces a scoped token used to reach through
+// write/admin, or through read on the /ws/admin GET upgrade; a nil-scope
+// token and a person signed in by session keep access.
 const (
-	ScopeRead          = "read"
-	ScopeWrite         = "write"
-	ScopeAdmin         = "admin"
-	ScopeServersRead   = "servers:read"
-	ScopeVMsRead       = "vms:read"
-	ScopeVMsPlan       = "vms:plan"
-	ScopeVMsCreate     = "vms:create"
-	ScopeVMsDestroyOwn = "vms:destroy:own"
-	ScopeDBQuery       = "db:query"
+	ScopeRead           = "read"
+	ScopeWrite          = "write"
+	ScopeAdmin          = "admin"
+	ScopeServersRead    = "servers:read"
+	ScopeVMsRead        = "vms:read"
+	ScopeVMsPlan        = "vms:plan"
+	ScopeVMsCreate      = "vms:create"
+	ScopeVMsDestroyOwn  = "vms:destroy:own"
+	ScopeDBQuery        = "db:query"
+	ScopeDBCredentials  = "db:credentials"
+	ScopeContainersExec = "containers:exec"
 )
 
 // VM operations a token scope is checked against.
@@ -380,6 +395,34 @@ func RequireVMScope(op string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// TokenScopeAllows reports whether an API token's scopes permit a surface
+// gated by scope (APL-1232): a nil/empty set (legacy, unrestricted) does, and
+// otherwise only one that names scope, whatever else it holds.
+func TokenScopeAllows(scopes, scope string) bool {
+	has := scopeSet(scopes)
+	return len(has) == 0 || has[scope]
+}
+
+// RequireTokenScope gates a route on scope for API tokens with explicit
+// scopes (TokenScopeAllows); people signed in by session pass through, and
+// the route's role check wraps it either way. It never widens DualAuth's
+// method gate. Refusal: 403, error_code 4101, data {code: scope_missing,
+// needed}, and a warn event named after the scope (db:credentials →
+// db.credentials.denied).
+func RequireTokenScope(scope string, next http.HandlerFunc) http.HandlerFunc {
+	event := strings.ReplaceAll(scope, ":", ".") + ".denied"
+	return func(w http.ResponseWriter, r *http.Request) {
+		if scopes, isToken := GetAPITokenScopesFromContext(r.Context()); isToken && !TokenScopeAllows(scopes, scope) {
+			logger.EventCtx(r.Context(), logger.LevelWarn, event, "auth", "api token lacks the "+scope+" scope",
+				logger.F{"code": "scope_missing", "needed": scope, "path": r.URL.Path})
+			responder.SendErrorWithData(w, http.StatusForbidden, "api token lacks the "+scope+" scope", 4101,
+				map[string]any{"code": "scope_missing", "needed": scope})
+			return
+		}
+		next(w, r)
+	}
+}
+
 // RequireDBQueryScope gates the managed-database query route (APL-1232): an
 // API token with explicit scopes needs db:query, whatever else it holds
 // (write and admin included), because the route reads every managed
@@ -387,18 +430,7 @@ func RequireVMScope(op string, next http.HandlerFunc) http.HandlerFunc {
 // tokens and people pass through; RequireAdmin wraps it either way.
 // Refusal: 403, error_code 4101, data {code: scope_missing, needed: db:query}.
 func RequireDBQueryScope(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if scopes, isToken := GetAPITokenScopesFromContext(r.Context()); isToken {
-			if has := scopeSet(scopes); len(has) > 0 && !has[ScopeDBQuery] {
-				logger.EventCtx(r.Context(), logger.LevelWarn, "db.query.denied", "database", "database query denied",
-					logger.F{"code": "scope_missing", "needed": ScopeDBQuery})
-				responder.SendErrorWithData(w, http.StatusForbidden, "api token lacks the "+ScopeDBQuery+" scope", 4101,
-					map[string]any{"code": "scope_missing", "needed": ScopeDBQuery})
-				return
-			}
-		}
-		next(w, r)
-	}
+	return RequireTokenScope(ScopeDBQuery, next)
 }
 
 // isDBQueryPath reports whether path is /admin/database-instances/{id}/query.
@@ -469,7 +501,7 @@ func NormalizeApiTokenScopes(scopes *string) (*string, bool) {
 			continue
 		}
 		switch v {
-		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn, ScopeDBQuery:
+		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn, ScopeDBQuery, ScopeDBCredentials, ScopeContainersExec:
 		default:
 			return nil, false
 		}
