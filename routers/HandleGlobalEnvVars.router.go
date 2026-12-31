@@ -13,8 +13,10 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// HandleListGlobalEnvVars returns all global environment variables.
-// Secret values are decrypted for admin users and masked for non-admin users.
+// HandleListGlobalEnvVars returns all global environment variables. Secret
+// values are decrypted for whoever may read secrets (canReadSecrets: admins,
+// but not an admin's API token without secrets:read) and "***" for everyone
+// else.
 // GET /admin/env-vars
 func HandleListGlobalEnvVars(w http.ResponseWriter, r *http.Request) {
 	user, ok := middleware.GetUserFromContext(r.Context())
@@ -23,21 +25,19 @@ func HandleListGlobalEnvVars(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vars, err := query.ListGlobalEnvVars(db.DB)
+	vars, err := listGlobalEnvVars(db.DB)
 	if err != nil {
 		responder.QueryError(w, err, "failed to list global env vars")
 		return
 	}
 
-	isAdmin := user.Role == "admin"
+	readSecrets := canReadSecrets(r)
 
 	result := make([]map[string]any, 0, len(*vars))
 	for _, gv := range *vars {
-		decrypted, _ := crypto.Decrypt(gv.EncryptedValue)
-
-		value := decrypted
-		if gv.IsSecret && !isAdmin {
-			value = "***"
+		value := secretMask
+		if !gv.IsSecret || readSecrets {
+			value, _ = decryptEnvValue(gv.EncryptedValue)
 		}
 
 		result = append(result, map[string]any{
@@ -80,24 +80,27 @@ func HandleCreateGlobalEnvVar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	gv, err := query.CreateGlobalEnvVar(db.DB, body.Key, encrypted, body.IsSecret)
+	gv, err := envCreateGlobal(db.DB, body.Key, encrypted, body.IsSecret)
 	if err != nil {
 		responder.QueryError(w, err, "failed to create global env var")
 		return
 	}
 
-	// Return decrypted value in the response
-	decrypted, _ := crypto.Decrypt(gv.EncryptedValue)
+	// The stored value, as the list would show it to this caller.
+	value := secretMask
+	if !gv.IsSecret || canReadSecrets(r) {
+		value, _ = decryptEnvValue(gv.EncryptedValue)
+	}
 	result := map[string]any{
 		"id":          gv.ID,
 		"key":         gv.Key,
-		"value":       decrypted,
+		"value":       value,
 		"is_secret":   gv.IsSecret,
 		"updated_at":  gv.UpdatedAt,
 		"inserted_at": gv.InsertedAt,
 	}
 
-	logAudit(r, "create", "global_env_var", intPtr(gv.ID), strPtr(gv.Key))
+	envAudit(r, "create", "global_env_var", intPtr(gv.ID), strPtr(gv.Key))
 	responder.NewCreated(w, result, "global env var created")
 }
 
@@ -120,7 +123,7 @@ func HandleUpdateGlobalEnvVar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fetch existing to get current values
-	existing, err := query.GetGlobalEnvVar(db.DB, id)
+	existing, err := envGetGlobal(db.DB, id)
 	if err != nil {
 		responder.NotFound(w)
 		return
@@ -128,6 +131,18 @@ func HandleUpdateGlobalEnvVar(w http.ResponseWriter, r *http.Request) {
 
 	encryptedValue := existing.EncryptedValue
 	isSecret := existing.IsSecret
+
+	// A secret's value comes back as "***" to whoever may not read it; saving
+	// that keeps the stored value, as for stack env vars.
+	if existing.IsSecret && body.Value != nil && *body.Value == secretMask {
+		body.Value = nil
+	}
+	// Whoever may not read secrets may not set is_secret false while keeping
+	// the value: that would reveal it. With a new value it reveals nothing.
+	if existing.IsSecret && body.IsSecret != nil && !*body.IsSecret && body.Value == nil && !canReadSecrets(r) {
+		refuseDeclassify(w, r, "global env var is_secret")
+		return
+	}
 
 	if body.Value != nil {
 		encryptedValue, err = crypto.Encrypt(*body.Value)
@@ -140,12 +155,12 @@ func HandleUpdateGlobalEnvVar(w http.ResponseWriter, r *http.Request) {
 		isSecret = *body.IsSecret
 	}
 
-	if err := query.UpdateGlobalEnvVar(db.DB, id, encryptedValue, isSecret); err != nil {
+	if err := envUpdateGlobal(db.DB, id, encryptedValue, isSecret); err != nil {
 		responder.QueryError(w, err, "failed to update global env var")
 		return
 	}
 
-	logAudit(r, "update", "global_env_var", intPtr(id), nil)
+	envAudit(r, "update", "global_env_var", intPtr(id), nil)
 	responder.New(w, nil, "global env var updated")
 }
 

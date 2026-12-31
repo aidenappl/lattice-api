@@ -291,8 +291,16 @@ func WorkerTokenAuthWithID(r *http.Request) (int, int, bool) {
 //	containers:exec — container shells over /ws/admin (exec_start/input/
 //	                  resize/close). Every token with explicit scopes needs
 //	                  it; the session's role check (editor+) still applies.
+//	secrets:read    — secret env values: stack env vars named in
+//	                  secret_env_keys and global env vars with is_secret.
+//	                  A token with explicit scopes but without it gets them
+//	                  as "***", as a non-admin does, and may not make a
+//	                  secret readable (unmark it, or set is_secret false,
+//	                  while keeping its value). The owner must still be an
+//	                  admin. It grants no request of its own: pair it with
+//	                  read or write (routers.canReadSecrets).
 //
-// These three (APL-1232) close surfaces a scoped token used to reach through
+// These four (APL-1232) close surfaces a scoped token used to reach through
 // write/admin, or through read on the /ws/admin GET upgrade; a nil-scope
 // token and a person signed in by session keep access.
 const (
@@ -307,6 +315,7 @@ const (
 	ScopeDBQuery        = "db:query"
 	ScopeDBCredentials  = "db:credentials"
 	ScopeContainersExec = "containers:exec"
+	ScopeSecretsRead    = "secrets:read"
 )
 
 // VM operations a token scope is checked against.
@@ -501,7 +510,7 @@ func NormalizeApiTokenScopes(scopes *string) (*string, bool) {
 			continue
 		}
 		switch v {
-		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn, ScopeDBQuery, ScopeDBCredentials, ScopeContainersExec:
+		case ScopeRead, ScopeWrite, ScopeAdmin, ScopeServersRead, ScopeVMsRead, ScopeVMsPlan, ScopeVMsCreate, ScopeVMsDestroyOwn, ScopeDBQuery, ScopeDBCredentials, ScopeContainersExec, ScopeSecretsRead:
 		default:
 			return nil, false
 		}
