@@ -98,7 +98,7 @@ type envStore struct {
 func stubEnvQueries(t *testing.T) *envStore {
 	t.Helper()
 	s := &envStore{
-		stack: structs.Stack{ID: 7, EnvVars: strp(`{"DB_PASSWORD":"hunter2","PORT":"8000"}`), SecretEnvKeys: strp(`["DB_PASSWORD"]`)},
+		stack:  structs.Stack{ID: 7, EnvVars: strp(`{"DB_PASSWORD":"hunter2","PORT":"8000"}`), SecretEnvKeys: strp(`["DB_PASSWORD"]`)},
 		global: structs.GlobalEnvVar{ID: 4, Key: "API_KEY", EncryptedValue: "sk-global", IsSecret: true},
 	}
 	prev := []any{envGetStack, envUpdateStack, envGetGlobal, envCreateGlobal, envUpdateGlobal, envAudit, listGlobalEnvVars, decryptEnvValue}
