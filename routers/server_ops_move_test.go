@@ -117,33 +117,6 @@ func TestPlanMoveStatelessStillBlocksUnmovable(t *testing.T) {
 	}
 }
 
-func TestChooseMoveTarget(t *testing.T) {
-	tgt := func(id int, free *float64, rolling bool) PlanTarget {
-		return PlanTarget{WorkerID: id, WorkerName: fmt.Sprint("w", id), FreeMemoryMB: free, InRollingSet: rolling}
-	}
-	cases := []struct {
-		name    string
-		targets []PlanTarget
-		want    int // 0 = none
-	}{
-		{"most free memory", []PlanTarget{tgt(1, fp(100), false), tgt(2, fp(900), false), tgt(3, fp(500), false)}, 2},
-		{"no metrics ranks last", []PlanTarget{tgt(1, nil, false), tgt(2, fp(1), false)}, 2},
-		{"tie: lowest id", []PlanTarget{tgt(5, fp(100), false), tgt(4, fp(100), false)}, 4},
-		{"no metrics anywhere: lowest id", []PlanTarget{tgt(9, nil, false), tgt(7, nil, false)}, 7},
-		{"never a server in the rolling run", []PlanTarget{tgt(1, fp(9999), true), tgt(2, fp(1), false)}, 2},
-		{"only rolling targets", []PlanTarget{tgt(1, fp(9999), true)}, 0},
-		{"none", nil, 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := ChooseMoveTarget(tc.targets)
-			if (got == nil) != (tc.want == 0) || (got != nil && got.WorkerID != tc.want) {
-				t.Errorf("got %+v, want worker %d", got, tc.want)
-			}
-		})
-	}
-}
-
 // fakeMover records calls in order.
 type fakeMover struct {
 	mu          sync.Mutex

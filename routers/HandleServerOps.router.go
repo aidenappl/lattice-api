@@ -30,30 +30,38 @@ func opUserID(r *http.Request) *int {
 	return nil
 }
 
-// planMoveFlag reads move_stateless from the plan request: the query
-// (?move_stateless=true) or the JSON body ({"move_stateless": true}).
-func planMoveFlag(r *http.Request, body *bool) bool {
-	if v, err := strconv.ParseBool(r.URL.Query().Get("move_stateless")); err == nil && v {
+// planFlag reads a plan request flag (move_stateless,
+// accept_stateful_downtime): the query (?name=true) or the JSON body.
+func planFlag(r *http.Request, name string, body *bool) bool {
+	if v, err := strconv.ParseBool(r.URL.Query().Get(name)); err == nil && v {
 		return true
 	}
 	return body != nil && *body
 }
 
+// planFlags is a plan request's optional body.
+type planFlags struct {
+	MoveStateless *bool `json:"move_stateless"`
+	// AcceptStatefulDowntime (APL-1388): stacks that won't move and
+	// managed databases go down with the server instead of blocking.
+	AcceptStatefulDowntime *bool `json:"accept_stateful_downtime"`
+}
+
 // optionalPlanBody reads a single-server plan's optional JSON body.
-func optionalPlanBody(w http.ResponseWriter, r *http.Request) (*bool, bool) {
-	var body struct {
-		MoveStateless *bool `json:"move_stateless"`
-	}
+func optionalPlanBody(w http.ResponseWriter, r *http.Request) (planFlags, bool) {
+	var body planFlags
 	err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
 	if err != nil && !errors.Is(err, io.EOF) {
 		responder.BadBody(w, err)
-		return nil, false
+		return body, false
 	}
-	return body.MoveStateless, true
+	return body, true
 }
 
-func (s *ServerOps) respondPlans(w http.ResponseWriter, r *http.Request, kind string, servers []*structs.Server, move bool) {
-	ops, plans, err := s.CreatePlans(kind, servers, opUserID(r), move)
+func (s *ServerOps) respondPlans(w http.ResponseWriter, r *http.Request, kind string, servers []*structs.Server, f planFlags) {
+	move := planFlag(r, "move_stateless", f.MoveStateless)
+	accept := planFlag(r, "accept_stateful_downtime", f.AcceptStatefulDowntime)
+	ops, plans, err := s.CreatePlans(kind, servers, opUserID(r), move, accept)
 	if err != nil {
 		responder.QueryError(w, err, "failed to plan")
 		return
@@ -65,7 +73,7 @@ func (s *ServerOps) respondPlans(w http.ResponseWriter, r *http.Request, kind st
 		id := o.ServerID
 		logAudit(r, kind+"_plan", "server", &id, &o.PlanID)
 	}
-	resp := map[string]any{"kind": kind, "move_stateless": move, "plans": out}
+	resp := map[string]any{"kind": kind, "move_stateless": move, "accept_stateful_downtime": accept, "plans": out}
 	if len(ops) > 0 && ops[0].RollingID != nil {
 		resp["rolling_id"] = *ops[0].RollingID
 	}
@@ -81,15 +89,16 @@ func (s *ServerOps) planOne(w http.ResponseWriter, r *http.Request, kind string)
 	if !ok {
 		return
 	}
-	bodyMove, ok := optionalPlanBody(w, r)
+	flags, ok := optionalPlanBody(w, r)
 	if !ok {
 		return
 	}
-	s.respondPlans(w, r, kind, []*structs.Server{srv}, planMoveFlag(r, bodyMove))
+	s.respondPlans(w, r, kind, []*structs.Server{srv}, flags)
 }
 
 // HandlePlanPatch POST /admin/servers/{id}/patch/plan[?move_stateless=true]
-// (session admin); the body may carry {"move_stateless": true} instead.
+// [&accept_stateful_downtime=true] (session admin); the body may carry
+// {"move_stateless": true, "accept_stateful_downtime": true} instead.
 func (s *ServerOps) HandlePlanPatch(w http.ResponseWriter, r *http.Request) {
 	s.planOne(w, r, OP_PATCH)
 }
@@ -100,11 +109,12 @@ func (s *ServerOps) HandlePlanRearm(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandlePlanRollingPatch POST /admin/servers/patch/plan {server_ids,
-// move_stateless?} (session admin): one plan per server, run one at a time.
+// move_stateless?, accept_stateful_downtime?} (session admin): one plan per
+// server, run one at a time.
 func (s *ServerOps) HandlePlanRollingPatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ServerIDs     []int `json:"server_ids"`
-		MoveStateless *bool `json:"move_stateless"`
+		ServerIDs []int `json:"server_ids"`
+		planFlags
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 		responder.BadBody(w, err)
@@ -128,7 +138,7 @@ func (s *ServerOps) HandlePlanRollingPatch(w http.ResponseWriter, r *http.Reques
 		}
 		servers = append(servers, srv)
 	}
-	s.respondPlans(w, r, OP_PATCH, servers, planMoveFlag(r, body.MoveStateless))
+	s.respondPlans(w, r, OP_PATCH, servers, body.planFlags)
 }
 
 type runBody struct {
@@ -140,6 +150,8 @@ type runBody struct {
 	// MoveStateless: move the movable stacks off the affected workers
 	// before maintenance instead of refusing the run.
 	MoveStateless bool `json:"move_stateless"`
+	// AcceptStatefulDowntime must match the plan's (APL-1388).
+	AcceptStatefulDowntime bool `json:"accept_stateful_downtime"`
 }
 
 // ConfirmMatches checks a typed confirmation against the server names, in
@@ -156,21 +168,24 @@ func ConfirmMatches(names, typed []string) bool {
 	return true
 }
 
-func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string, ops []query.ServerOperation, typed []string, ack, move bool) {
+func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string, ops []query.ServerOperation, typed []string, ack, move, accept bool) {
 	now := s.now()
 	var names []string
 	refusals := map[string]any{}
 	missingHelper := []map[string]any{}
-	others := map[int]bool{}
-	for _, o := range ops {
-		others[o.ServerID] = true
-	}
-	for _, o := range ops {
+	servers := make([]*structs.Server, 0, len(ops))
+	stored := make([]ServerOpPlan, len(ops))
+	pins := make([]map[int]int, len(ops))
+	for i, o := range ops {
 		if o.Kind != kind {
 			responder.SendError(w, http.StatusBadRequest, "the plan is not a "+kind+" plan")
 			return
 		}
 		if ve := PlanExpired(o, now); ve != nil {
+			sendVMError(w, ve, "")
+			return
+		}
+		if ve := PlanMismatch(o, accept); ve != nil {
 			sendVMError(w, ve, "")
 			return
 		}
@@ -180,20 +195,27 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 			return
 		}
 		names = append(names, srv.Name)
-		set := map[int]bool{}
-		for id := range others {
-			if id != o.ServerID {
-				set[id] = true
-			}
+		servers = append(servers, srv)
+		_ = json.Unmarshal(o.Plan, &stored[i]) // stored by CreatePlans; a bad row pins nothing and lists no downtime
+		pins[i] = PinnedMoves(stored[i])
+	}
+	// Re-plan the way the plans were made: in order, each seeing what the
+	// earlier servers' moves reserve, with the stored assignments pinned.
+	freshPlans, err := s.PlanSequence(kind, servers, move, accept, pins)
+	if err != nil {
+		responder.QueryError(w, err, "failed to re-plan")
+		return
+	}
+	for i, fresh := range freshPlans {
+		srv := servers[i]
+		msg := RunRefusal(fresh, ack)
+		if msg == "" {
+			msg = DowntimeRefusal(stored[i], fresh)
 		}
-		fresh, err := s.PlanFor(kind, srv, set, move)
-		if err != nil {
-			responder.QueryError(w, err, "failed to re-plan")
-			return
-		}
-		if msg := RunRefusal(fresh, ack); msg != "" {
+		if msg != "" {
 			refusals[srv.Name] = map[string]any{"server_id": srv.ID, "reason": msg, "blockers": fresh.Blockers,
-				"requires_unmanaged_ack": fresh.RequiresAck, "unmanaged_vms": fresh.UnmanagedVMs, "workers": fresh.Workers}
+				"requires_unmanaged_ack": fresh.RequiresAck, "unmanaged_vms": fresh.UnmanagedVMs, "workers": fresh.Workers,
+				"requires_downtime_ack": fresh.RequiresDowntimeAck, "downtime": fresh.Downtime}
 			if MaintHelperMissing(srv) {
 				missingHelper = append(missingHelper, map[string]any{"server_id": srv.ID, "name": srv.Name})
 			}
@@ -208,11 +230,12 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 		return
 	}
 	if len(refusals) > 0 {
-		msg := "the run is refused: move the stacks and databases off the affected workers, or acknowledge unmanaged vms"
+		msg := "the run is refused: move the stacks and databases off the affected workers (or plan with accept_stateful_downtime), or acknowledge unmanaged vms"
 		if move {
-			msg = "the run is refused: some stacks can't be moved automatically, or managed databases remain; move them, or acknowledge unmanaged vms"
+			msg = "the run is refused: some stacks can't be moved automatically, or managed databases remain; move them (or plan with accept_stateful_downtime), or acknowledge unmanaged vms"
 		}
-		responder.SendErrorWithData(w, http.StatusConflict, msg, 1000, map[string]any{"refusals": refusals, "move_stateless": move})
+		responder.SendErrorWithData(w, http.StatusConflict, msg, 1000, map[string]any{"refusals": refusals, "move_stateless": move,
+			"accept_stateful_downtime": accept})
 		return
 	}
 	if err := s.Start(r.Context(), ops, ack, move); err != nil {
@@ -226,7 +249,8 @@ func (s *ServerOps) startRun(w http.ResponseWriter, r *http.Request, kind string
 	}
 	for _, o := range ops {
 		id := o.ServerID
-		d, _ := json.Marshal(map[string]any{"plan_id": o.PlanID, "operation_id": o.ID, "ack_unmanaged_vms": ack, "move_stateless": move}) // plain values
+		d, _ := json.Marshal(map[string]any{"plan_id": o.PlanID, "operation_id": o.ID, "ack_unmanaged_vms": ack, "move_stateless": move,
+			"accept_stateful_downtime": accept}) // plain values
 		ds := string(d)
 		logAudit(r, kind+"_start", "server", &id, &ds)
 	}
@@ -265,19 +289,20 @@ func (s *ServerOps) runOne(w http.ResponseWriter, r *http.Request, kind string) 
 		responder.QueryError(w, err, "failed to load plan")
 		return
 	}
-	s.startRun(w, r, kind, []query.ServerOperation{*op}, []string{body.ConfirmName}, body.AckUnmanagedVMs, body.MoveStateless)
+	s.startRun(w, r, kind, []query.ServerOperation{*op}, []string{body.ConfirmName}, body.AckUnmanagedVMs, body.MoveStateless, body.AcceptStatefulDowntime)
 }
 
 // HandleRunPatch POST /admin/servers/{id}/patch {plan_id, confirm_name,
-// ack_unmanaged_vms?, move_stateless?} (session admin).
+// ack_unmanaged_vms?, move_stateless?, accept_stateful_downtime? (must match
+// the plan's)} (session admin).
 func (s *ServerOps) HandleRunPatch(w http.ResponseWriter, r *http.Request) { s.runOne(w, r, OP_PATCH) }
 
 // HandleRunRearm POST /admin/servers/{id}/rearm (session admin).
 func (s *ServerOps) HandleRunRearm(w http.ResponseWriter, r *http.Request) { s.runOne(w, r, OP_REARM) }
 
 // HandleRunRollingPatch POST /admin/servers/patch {rolling_id,
-// confirm_names[] (in plan order), ack_unmanaged_vms?, move_stateless?}
-// (session admin).
+// confirm_names[] (in plan order), ack_unmanaged_vms?, move_stateless?,
+// accept_stateful_downtime? (must match the plan's)} (session admin).
 func (s *ServerOps) HandleRunRollingPatch(w http.ResponseWriter, r *http.Request) {
 	var body runBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
@@ -297,7 +322,7 @@ func (s *ServerOps) HandleRunRollingPatch(w http.ResponseWriter, r *http.Request
 		responder.SendError(w, http.StatusNotFound, "no such rolling plan")
 		return
 	}
-	s.startRun(w, r, OP_PATCH, ops, body.ConfirmNames, body.AckUnmanagedVMs, body.MoveStateless)
+	s.startRun(w, r, OP_PATCH, ops, body.ConfirmNames, body.AckUnmanagedVMs, body.MoveStateless, body.AcceptStatefulDowntime)
 }
 
 // HandleListServerOperations GET /admin/servers/operations?server_id=&status=&kind=

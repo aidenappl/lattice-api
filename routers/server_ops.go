@@ -87,6 +87,26 @@ func PlanExpired(o query.ServerOperation, now time.Time) *VMError {
 		"server_id": o.ServerID, "status": o.Status, "expires_at": o.ExpiresAt}}
 }
 
+// ErrCodeServerPlanMismatch: a run's accept_stateful_downtime differs from
+// the plan's (APL-1388; data.code "plan_mismatch"): plan again.
+const ErrCodeServerPlanMismatch = 4116
+
+// PlanMismatch is the 409 for running a plan with a different
+// accept_stateful_downtime than it was made with, or nil when they match.
+// The flag is part of the plan: a run can't add or drop it.
+func PlanMismatch(o query.ServerOperation, accept bool) *VMError {
+	if o.AcceptStatefulDowntime == accept {
+		return nil
+	}
+	msg := "the plan was made without accept_stateful_downtime: plan again with it"
+	if o.AcceptStatefulDowntime {
+		msg = "the plan was made with accept_stateful_downtime: run it with the flag, or plan again without it"
+	}
+	return &VMError{Status: 409, Code: ErrCodeServerPlanMismatch, Message: msg, Data: map[string]any{
+		"code": "plan_mismatch", "field": "accept_stateful_downtime", "planned": o.AcceptStatefulDowntime, "requested": accept,
+		"plan_id": o.PlanID, "operation_id": o.ID, "server_id": o.ServerID}}
+}
+
 // RunSteps is a run's step sequence: OpSteps, after move_stacks when the
 // run moves stateless stacks.
 func RunSteps(kind string, moveStateless bool) []string {
@@ -147,7 +167,7 @@ type ServerOps struct {
 	// Mover overrides the live stack mover (tests).
 	Mover StackMover
 	// plan overrides PlanFor (tests).
-	plan func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error)
+	plan func(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error)
 	// hostSend and hostConnected override the host hub (tests).
 	hostSend      func(serverID int, v any) error
 	hostConnected func(serverID int) bool
@@ -208,10 +228,11 @@ func dur(d, def time.Duration) time.Duration {
 func labelsMap(raw *string) map[string]string { return parseWorkerLabels(raw) }
 
 // planInput gathers what BuildServerOpPlan reads for one server.
-func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlanInput, error) {
-	in := ServerOpPlanInput{Kind: kind, Server: *srv, Connected: s.hostUp(srv.ID), MoveStateless: move,
-		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, RollingSet: rolling, MoveBlockers: map[int][]string{},
-		RecordEphemeral: map[int][]string{}}
+func (s *ServerOps) planInput(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlanInput, error) {
+	in := ServerOpPlanInput{Kind: kind, Server: *srv, Connected: s.hostUp(srv.ID),
+		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, MoveBlockers: map[int][]string{},
+		RecordEphemeral: map[int][]string{}, StackMemoryMB: map[int]float64{}}
+	o.Apply(&in)
 	updates, err := query.ListServerUpdates(db.DB, srv.ID)
 	if err != nil {
 		return in, err
@@ -246,7 +267,8 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 			free[m.WorkerID] = m.MemoryFreeMB
 		}
 	} else {
-		// Without metrics every target ties and the lowest worker id wins.
+		// Without metrics no target's room can be checked: a move_stateless
+		// plan blocks its movable stacks (APL-1389).
 		logger.Warn("server", "plan: worker metrics unavailable", logger.F{"error": err})
 	}
 	for _, w := range rows {
@@ -271,13 +293,25 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 		}
 		if stacks != nil {
 			in.Stacks[id] = *stacks
+			usage := workerContainerMemory(id)
 			for _, st := range *stacks {
-				reasons, ephemeral, err := stackRecordMoveBlockers(st)
+				containers, err := query.ListContainersByStack(db.DB, st.ID)
+				if err != nil {
+					return in, err
+				}
+				var cs []structs.Container
+				if containers != nil {
+					cs = *containers
+				}
+				reasons, ephemeral, err := stackRecordMoveBlockers(st, cs)
 				if err != nil {
 					return in, err
 				}
 				in.MoveBlockers[st.ID] = reasons
 				in.RecordEphemeral[st.ID] = ephemeral
+				if mb, ok := stackMemoryUse(cs, usage); ok {
+					in.StackMemoryMB[st.ID] = mb
+				}
 			}
 		}
 		if in.Databases[id], err = query.ActiveDatabasesOnWorker(db.DB, id); err != nil {
@@ -287,21 +321,60 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 	return in, nil
 }
 
+// containerUsage is a worker's latest container memory samples, by
+// container id and by name.
+type containerUsage struct {
+	byID   map[int]float64
+	byName map[string]float64
+}
+
+// workerContainerMemory reads a worker's latest container memory samples
+// (APL-1389). An error reads as none: the estimate falls back.
+func workerContainerMemory(workerID int) containerUsage {
+	u := containerUsage{byID: map[int]float64{}, byName: map[string]float64{}}
+	rows, err := query.GetLatestWorkerContainerMetrics(db.DB, workerID)
+	if err != nil {
+		logger.Warn("server", "plan: container metrics unavailable", logger.F{"worker_id": workerID, "error": err})
+		return u
+	}
+	for _, m := range rows {
+		if m.MemUsageMB == nil {
+			continue
+		}
+		if m.ContainerID != nil {
+			u.byID[*m.ContainerID] = *m.MemUsageMB
+		}
+		u.byName[m.ContainerName] = *m.MemUsageMB
+	}
+	return u
+}
+
+// stackMemoryUse sums a stack's containers' recent memory use; false when
+// none has a sample.
+func stackMemoryUse(containers []structs.Container, u containerUsage) (float64, bool) {
+	total, found := 0.0, false
+	for _, c := range containers {
+		mb, ok := u.byID[c.ID]
+		if !ok {
+			mb, ok = u.byName[c.Name]
+		}
+		if ok {
+			total += mb
+			found = true
+		}
+	}
+	return total, found
+}
+
 // stackRecordMoveBlockers is why a stack's records (not its compose) keep
 // it from moving: container volume mounts, stack volumes, an operator stop.
 // Mounts and stack volume rows that are ephemeral under the stack's compose
 // (APL-1376) don't block; their names come back as ephemeral.
-func stackRecordMoveBlockers(st structs.Stack) (out, ephemeral []string, err error) {
+func stackRecordMoveBlockers(st structs.Stack, containers []structs.Container) (out, ephemeral []string, err error) {
 	vols := ClassifyStackVolumes(st.ComposeYAML)
-	containers, err := query.ListContainersByStack(db.DB, st.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if containers != nil {
-		for _, c := range *containers {
-			if c.Volumes != nil {
-				out = append(out, vols.RecordMountBlockers(c.Name, *c.Volumes)...)
-			}
+	for _, c := range containers {
+		if c.Volumes != nil {
+			out = append(out, vols.RecordMountBlockers(c.Name, *c.Volumes)...)
 		}
 	}
 	rows, err := query.ListVolumesByStack(db.DB, st.ID)
@@ -323,31 +396,28 @@ func stackRecordMoveBlockers(st structs.Stack) (out, ephemeral []string, err err
 	return out, vols.Ephemeral, nil
 }
 
-// PlanFor builds a fresh plan for a server. move plans a move_stateless run.
-func (s *ServerOps) PlanFor(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+// PlanFor builds a fresh plan for a server.
+func (s *ServerOps) PlanFor(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error) {
 	if s.plan != nil {
-		return s.plan(kind, srv, rolling, move)
+		return s.plan(kind, srv, o)
 	}
-	in, err := s.planInput(kind, srv, rolling, move)
+	in, err := s.planInput(kind, srv, o)
 	if err != nil {
 		return ServerOpPlan{}, err
 	}
 	return BuildServerOpPlan(in), nil
 }
 
-// CreatePlans stores a plan per server (a rolling run when more than one).
-func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *int, move bool) ([]query.ServerOperation, []ServerOpPlan, error) {
+// PlanSequence plans servers in order, each with the others as its rolling
+// set and the memory the earlier ones' moves reserve on their targets
+// (APL-1389). pins, when given, are each server's stored assignments.
+func (s *ServerOps) PlanSequence(kind string, servers []*structs.Server, move, accept bool, pins []map[int]int) ([]ServerOpPlan, error) {
 	ids := map[int]bool{}
 	for _, srv := range servers {
 		ids[srv.ID] = true
 	}
-	var rollingID *string
-	if len(servers) > 1 {
-		r := newUUID()
-		rollingID = &r
-	}
-	var ops []query.ServerOperation
-	var plans []ServerOpPlan
+	reserved := map[int]float64{}
+	plans := make([]ServerOpPlan, 0, len(servers))
 	for i, srv := range servers {
 		others := map[int]bool{}
 		for id := range ids {
@@ -355,16 +425,45 @@ func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *
 				others[id] = true
 			}
 		}
-		p, err := s.PlanFor(kind, srv, others, move)
-		if err != nil {
-			return nil, nil, err
+		o := PlanOptions{Rolling: others, MoveStateless: move, AcceptStatefulDowntime: accept, Reserved: map[int]float64{}}
+		for w, mb := range reserved {
+			o.Reserved[w] = mb
 		}
-		b, err := json.Marshal(p)
+		if i < len(pins) {
+			o.Pinned = pins[i]
+		}
+		p, err := s.PlanFor(kind, srv, o)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range p.MoveTargets {
+			reserved[t.WorkerID] += t.AssignedMB
+		}
+		plans = append(plans, p)
+	}
+	return plans, nil
+}
+
+// CreatePlans stores a plan per server (a rolling run when more than one).
+// accept (accept_stateful_downtime) is stored on each: a run must match it.
+func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *int, move, accept bool) ([]query.ServerOperation, []ServerOpPlan, error) {
+	var rollingID *string
+	if len(servers) > 1 {
+		r := newUUID()
+		rollingID = &r
+	}
+	plans, err := s.PlanSequence(kind, servers, move, accept, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ops []query.ServerOperation
+	for i, srv := range servers {
+		b, err := json.Marshal(plans[i])
 		if err != nil {
 			return nil, nil, err
 		}
 		o := query.ServerOperation{PlanID: newUUID(), Kind: kind, ServerID: srv.ID, RollingID: rollingID, Plan: b,
-			CreatedByUserID: userID, ExpiresAt: s.now().Add(dur(s.PlanTTL, 15*time.Minute))}
+			AcceptStatefulDowntime: accept, CreatedByUserID: userID, ExpiresAt: s.now().Add(dur(s.PlanTTL, 15*time.Minute))}
 		if rollingID != nil {
 			idx := i
 			o.RollingIndex = &idx
@@ -375,9 +474,26 @@ func (s *ServerOps) CreatePlans(kind string, servers []*structs.Server, userID *
 		}
 		o.ID, o.Status = id, OPS_PLANNED
 		ops = append(ops, o)
-		plans = append(plans, p)
 	}
 	return ops, plans, nil
+}
+
+// rollingOthers is the other servers of an operation's rolling run.
+func rollingOthers(op *query.ServerOperation) (map[int]bool, error) {
+	others := map[int]bool{}
+	if op.RollingID == nil {
+		return others, nil
+	}
+	rolling, err := query.ListRollingOperations(db.DB, *op.RollingID)
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range rolling {
+		if o.ServerID != op.ServerID {
+			others[o.ServerID] = true
+		}
+	}
+	return others, nil
 }
 
 // RunRefusal says why a fresh plan cannot run now ("" = it can).
@@ -490,6 +606,9 @@ type opRun struct {
 	licence *socket.HostLicence
 	since   time.Time
 	noBoot  bool
+	// accepted is the stored plan: its move assignments are pinned and its
+	// downtime is all an accept_stateful_downtime run may take down.
+	accepted ServerOpPlan
 }
 
 func (s *ServerOps) record(ctx context.Context, r *opRun, step, status string, detail map[string]any) {
@@ -566,6 +685,11 @@ func (s *ServerOps) run(ctx context.Context, id int) {
 	}
 	r := &opRun{op: op, report: map[string]any{}}
 	_ = json.Unmarshal(op.Plan, &r.plan) // stored by CreatePlans; a bad row re-plans in drain_check
+	r.accepted = r.plan
+	if op.AcceptStatefulDowntime {
+		// APL-1388: what the operator accepted goes down with the server.
+		r.report["downtime"] = r.plan.Downtime
+	}
 	r.server, err = query.GetServerByID(db.DB, op.ServerID)
 	if err != nil {
 		s.finish(ctx, r, STEP_MAINTENANCE_ON, err)
@@ -606,26 +730,22 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 		return nil, s.setMaintenance(sid, true)
 
 	case STEP_DRAIN_CHECK:
-		others := map[int]bool{}
-		if r.op.RollingID != nil {
-			rolling, err := query.ListRollingOperations(db.DB, *r.op.RollingID)
-			if err != nil {
-				return nil, err
-			}
-			for _, o := range rolling {
-				if o.ServerID != sid {
-					others[o.ServerID] = true
-				}
-			}
+		others, err := rollingOthers(r.op)
+		if err != nil {
+			return nil, err
 		}
 		// Strict: anything still on the workers now (a stack the move step
-		// left, or one added since) blocks.
-		fresh, err := s.PlanFor(r.op.Kind, r.server, others, false)
+		// left, or one added since) blocks, unless the run accepts stateful
+		// downtime and the stored plan listed it (APL-1388).
+		fresh, err := s.PlanFor(r.op.Kind, r.server, PlanOptions{Rolling: others, AcceptStatefulDowntime: r.op.AcceptStatefulDowntime})
 		if err != nil {
 			return nil, err
 		}
 		r.plan = fresh
 		if msg := RunRefusal(fresh, r.op.AckUnmanagedVMs); msg != "" {
+			return nil, errors.New(msg)
+		}
+		if msg := DowntimeRefusal(r.accepted, fresh); msg != "" {
 			return nil, errors.New(msg)
 		}
 		if l := fresh.Licence; l != nil {
@@ -750,28 +870,26 @@ func (s *ServerOps) doStep(ctx context.Context, r *opRun, step string) (map[stri
 	return nil, fmt.Errorf("unknown step %s", step)
 }
 
-// moveStacks is the move_stacks step: re-plan with move_stateless, refuse
-// on any blocker (a stack it can't move, a managed database), then move each
-// will_move stack. A failed move ends the run failed_blocked before anything
-// touches the host.
+// moveStacks is the move_stacks step: re-plan with move_stateless and the
+// stored plan's assignments pinned (APL-1389), refuse on any blocker (a
+// stack it can't move, a managed database, unless the run accepts stateful
+// downtime and the stored plan listed them), then move each will_move
+// stack. A failed move ends the run failed_blocked before anything touches
+// the host.
 func (s *ServerOps) moveStacks(ctx context.Context, r *opRun) (map[string]any, error) {
-	others := map[int]bool{}
-	if r.op.RollingID != nil {
-		rolling, err := query.ListRollingOperations(db.DB, *r.op.RollingID)
-		if err != nil {
-			return nil, err
-		}
-		for _, o := range rolling {
-			if o.ServerID != r.op.ServerID {
-				others[o.ServerID] = true
-			}
-		}
+	others, err := rollingOthers(r.op)
+	if err != nil {
+		return nil, err
 	}
-	fresh, err := s.PlanFor(r.op.Kind, r.server, others, true)
+	fresh, err := s.PlanFor(r.op.Kind, r.server, PlanOptions{Rolling: others, MoveStateless: true,
+		AcceptStatefulDowntime: r.op.AcceptStatefulDowntime, Pinned: PinnedMoves(r.accepted)})
 	if err != nil {
 		return nil, err
 	}
 	if msg := RunRefusal(fresh, r.op.AckUnmanagedVMs); msg != "" {
+		return nil, errors.New(msg)
+	}
+	if msg := DowntimeRefusal(r.accepted, fresh); msg != "" {
 		return nil, errors.New(msg)
 	}
 	moves := PlannedMoves(fresh)

@@ -91,11 +91,11 @@ func moveTestOps(t *testing.T, f *fakeMover) (*ServerOps, *fakeHost, int) {
 		RebootDownTimeout: 5 * time.Second, VerifyTimeout: 5 * time.Second}
 	host := &fakeHost{t: t, ops: ops, serverID: sid}
 	ops.hostSend, ops.hostConnected = host.send, host.connected
-	ops.plan = func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+	ops.plan = func(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error) {
 		in := moveFixture()
 		in.Server.ID, in.Server.Name = srv.ID, srv.Name
 		in.Observed, in.LatticeVMs = nil, nil // no VMs to stop
-		in.MoveStateless = move
+		o.Apply(&in)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		// A stack the mover has pointed elsewhere is no longer on worker 100.
@@ -117,7 +117,7 @@ func runOpTo(t *testing.T, ops *ServerOps, sid int, move bool) *query.ServerOper
 	if err != nil {
 		t.Fatal(err)
 	}
-	planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, move)
+	planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, move, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,9 +232,10 @@ func TestPatchRunMovesEphemeralVolumeStacks(t *testing.T) {
 	f := newFakeMover()
 	ops, _, sid := moveTestOps(t, f)
 	forta := structs.Stack{ID: 5, Name: "Forta", ComposeYAML: sp("services:\n  forta:\n    image: x\n    volumes:\n      - forta-monitor-spool:/var/lib/monitor-spool\nvolumes:\n  forta-monitor-spool:\n")}
-	ops.plan = func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+	ops.plan = func(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error) {
 		in := moveFixture()
-		in.Server.ID, in.Server.Name, in.MoveStateless = srv.ID, srv.Name, move
+		in.Server.ID, in.Server.Name = srv.ID, srv.Name
+		o.Apply(&in)
 		in.Observed, in.LatticeVMs = nil, nil
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -275,9 +276,10 @@ func TestPatchRunMovesEphemeralVolumeStacks(t *testing.T) {
 func TestPatchRunRefusesUnmovableStacks(t *testing.T) {
 	f := newFakeMover()
 	ops, host, sid := moveTestOps(t, f)
-	ops.plan = func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+	ops.plan = func(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error) {
 		in := moveFixture()
-		in.Server.ID, in.Server.Name, in.MoveStateless = srv.ID, srv.Name, move
+		in.Server.ID, in.Server.Name = srv.ID, srv.Name
+		o.Apply(&in)
 		in.Observed, in.LatticeVMs = nil, nil
 		in.Stacks[100] = append(in.Stacks[100], structs.Stack{ID: 2, Name: "db",
 			ComposeYAML: sp("services:\n  db:\n    image: postgres\n    volumes: [data:/var/lib]\nvolumes:\n  data: {}\n")})
@@ -288,7 +290,7 @@ func TestPatchRunRefusesUnmovableStacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, move := range []bool{true, false} {
-		planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, move)
+		planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, move, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +351,7 @@ func TestRunRoutesAnswerPlanExpired(t *testing.T) {
 		if kind == OP_REARM {
 			h = ops.HandleRunRearm
 		}
-		planned, _, err := ops.CreatePlans(kind, []*structs.Server{srv}, nil, false)
+		planned, _, err := ops.CreatePlans(kind, []*structs.Server{srv}, nil, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,7 +369,7 @@ func TestRunRoutesAnswerPlanExpired(t *testing.T) {
 		check(kind+" used", code, out, "used")
 	}
 
-	planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv, srv2}, nil, false)
+	planned, _, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv, srv2}, nil, false, false)
 	if err != nil || planned[0].RollingID == nil {
 		t.Fatalf("rolling plan: %v", err)
 	}
@@ -384,7 +386,7 @@ func TestRunRoutesAnswerPlanExpired(t *testing.T) {
 	check("rolling used", code, out, "used")
 
 	// Lost race: the plan expires between the route's check and the claim.
-	planned, _, err = ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, false)
+	planned, _, err = ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

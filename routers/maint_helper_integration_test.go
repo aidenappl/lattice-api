@@ -80,7 +80,7 @@ func TestMaintHelperIngestAndDetail(t *testing.T) {
 func TestRunRouteAnswersMaintHelperMissing(t *testing.T) {
 	f := newFakeMover()
 	ops, _, sid := moveTestOps(t, f)
-	ops.plan = func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+	ops.plan = func(kind string, srv *structs.Server, o PlanOptions) (ServerOpPlan, error) {
 		in := moveFixture()
 		in.Kind = kind
 		in.Server.ID, in.Server.Name, in.Server.MaintHelper = srv.ID, srv.Name, srv.MaintHelper
@@ -96,7 +96,7 @@ func TestRunRouteAnswersMaintHelperMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	planned, plans, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, false)
+	planned, plans, err := ops.CreatePlans(OP_PATCH, []*structs.Server{srv}, nil, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
