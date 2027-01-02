@@ -25,6 +25,9 @@ type StackMove struct {
 	FromWorker int    `json:"from_worker_id"`
 	ToWorker   int    `json:"to_worker_id"`
 	ToName     string `json:"to_worker_name"`
+	// EphemeralVolumes start empty on the target (APL-1376); the old
+	// worker keeps its copy until pruned.
+	EphemeralVolumes []string `json:"ephemeral_volumes,omitempty"`
 }
 
 // MoveResult is how one move went.

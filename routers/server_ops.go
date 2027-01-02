@@ -210,7 +210,8 @@ func labelsMap(raw *string) map[string]string { return parseWorkerLabels(raw) }
 // planInput gathers what BuildServerOpPlan reads for one server.
 func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlanInput, error) {
 	in := ServerOpPlanInput{Kind: kind, Server: *srv, Connected: s.hostUp(srv.ID), MoveStateless: move,
-		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, RollingSet: rolling, MoveBlockers: map[int][]string{}}
+		Stacks: map[int][]structs.Stack{}, Databases: map[int][]string{}, RollingSet: rolling, MoveBlockers: map[int][]string{},
+		RecordEphemeral: map[int][]string{}}
 	updates, err := query.ListServerUpdates(db.DB, srv.ID)
 	if err != nil {
 		return in, err
@@ -271,11 +272,12 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 		if stacks != nil {
 			in.Stacks[id] = *stacks
 			for _, st := range *stacks {
-				reasons, err := stackRecordMoveBlockers(st.ID)
+				reasons, ephemeral, err := stackRecordMoveBlockers(st)
 				if err != nil {
 					return in, err
 				}
 				in.MoveBlockers[st.ID] = reasons
+				in.RecordEphemeral[st.ID] = ephemeral
 			}
 		}
 		if in.Databases[id], err = query.ActiveDatabasesOnWorker(db.DB, id); err != nil {
@@ -287,32 +289,38 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, rolling map[int]
 
 // stackRecordMoveBlockers is why a stack's records (not its compose) keep
 // it from moving: container volume mounts, stack volumes, an operator stop.
-func stackRecordMoveBlockers(stackID int) ([]string, error) {
-	var out []string
-	containers, err := query.ListContainersByStack(db.DB, stackID)
+// Mounts and stack volume rows that are ephemeral under the stack's compose
+// (APL-1376) don't block; their names come back as ephemeral.
+func stackRecordMoveBlockers(st structs.Stack) (out, ephemeral []string, err error) {
+	vols := ClassifyStackVolumes(st.ComposeYAML)
+	containers, err := query.ListContainersByStack(db.DB, st.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if containers != nil {
 		for _, c := range *containers {
 			if c.Volumes != nil {
-				v := strings.TrimSpace(*c.Volumes)
-				if v != "" && v != "[]" && v != "null" && v != "{}" {
-					out = append(out, "container "+c.Name+" mounts volumes")
-				}
+				out = append(out, vols.RecordMountBlockers(c.Name, *c.Volumes)...)
 			}
 		}
 	}
-	if vols, err := query.ListVolumesByStack(db.DB, stackID); err != nil {
-		return nil, err
-	} else if vols != nil && len(*vols) > 0 {
-		out = append(out, "stack volumes")
+	rows, err := query.ListVolumesByStack(db.DB, st.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rows != nil {
+		for _, v := range *rows {
+			if !vols.StackVolumeRowEphemeral(v.Name, v.MountPath) {
+				out = append(out, "stack volumes")
+				break
+			}
+		}
 	}
 	// An error reads as not stopped (the column may be missing).
-	if stopped, err := query.IsStackStopped(db.DB, stackID); err == nil && stopped {
+	if stopped, err := query.IsStackStopped(db.DB, st.ID); err == nil && stopped {
 		out = append(out, "stopped on purpose: moving it would start it")
 	}
-	return out, nil
+	return out, vols.Ephemeral, nil
 }
 
 // PlanFor builds a fresh plan for a server. move plans a move_stateless run.
@@ -810,7 +818,7 @@ func PlannedMoves(p ServerOpPlan) []StackMove {
 		for _, st := range w.Stacks {
 			if st.WillMove && st.MoveTarget != nil {
 				out = append(out, StackMove{StackID: st.StackID, Name: st.Name, FromWorker: st.WorkerID,
-					ToWorker: st.MoveTarget.WorkerID, ToName: st.MoveTarget.WorkerName})
+					ToWorker: st.MoveTarget.WorkerID, ToName: st.MoveTarget.WorkerName, EphemeralVolumes: st.EphemeralVolumes})
 			}
 		}
 	}

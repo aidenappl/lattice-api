@@ -223,6 +223,50 @@ func TestPatchRunMoveFailureBlocksBeforeTheHost(t *testing.T) {
 	}
 }
 
+// APL-1376: a stack whose only volume is a monitor spool moves with the
+// others, and the run's report names the volume recreated empty.
+func TestPatchRunMovesEphemeralVolumeStacks(t *testing.T) {
+	for _, id := range []int{1, 3, 5} {
+		forgetMovedAway(100, id)
+	}
+	f := newFakeMover()
+	ops, _, sid := moveTestOps(t, f)
+	forta := structs.Stack{ID: 5, Name: "Forta", ComposeYAML: sp("services:\n  forta:\n    image: x\n    volumes:\n      - forta-monitor-spool:/var/lib/monitor-spool\nvolumes:\n  forta-monitor-spool:\n")}
+	ops.plan = func(kind string, srv *structs.Server, rolling map[int]bool, move bool) (ServerOpPlan, error) {
+		in := moveFixture()
+		in.Server.ID, in.Server.Name, in.MoveStateless = srv.ID, srv.Name, move
+		in.Observed, in.LatticeVMs = nil, nil
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		left := []structs.Stack{}
+		for _, st := range append(in.Stacks[100], forta) {
+			if w, ok := f.workerOf[st.ID]; !ok || w == 100 {
+				left = append(left, st)
+			}
+		}
+		in.Stacks[100] = left
+		return BuildServerOpPlan(in), nil
+	}
+	op := runOpTo(t, ops, sid, true)
+	if op.Status != OPS_SUCCEEDED {
+		t.Fatalf("status %s (%v)", op.Status, derefStr(op.Error))
+	}
+	var report struct {
+		Moved []MoveResult `json:"moved_stacks"`
+	}
+	if err := json.Unmarshal(op.Report, &report); err != nil || len(report.Moved) != 3 {
+		t.Fatalf("report %s (%v)", op.Report, err)
+	}
+	for _, m := range report.Moved {
+		if m.StackID == 5 && (m.Status != "moved" || len(m.EphemeralVolumes) != 1 || m.EphemeralVolumes[0] != "forta-monitor-spool") {
+			t.Errorf("Forta's move: %+v", m)
+		}
+	}
+	if !strings.Contains(string(op.Report), `"ephemeral_volumes":["forta-monitor-spool"]`) {
+		t.Errorf("report JSON: %s", op.Report)
+	}
+}
+
 // Stacks that can't move still refuse the run with 409, flag or not.
 func TestPatchRunRefusesUnmovableStacks(t *testing.T) {
 	f := newFakeMover()

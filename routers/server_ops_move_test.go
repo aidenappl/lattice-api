@@ -53,7 +53,7 @@ func TestPlanMoveStatelessChoosesTargetsAndUnblocks(t *testing.T) {
 		t.Errorf("pinned can only go to w2: %+v", st["pinned"])
 	}
 	moves := PlannedMoves(p)
-	if len(moves) != 2 || moves[0] != (StackMove{StackID: 1, Name: "web", FromWorker: 100, ToWorker: 300, ToName: "w3"}) {
+	if m := moves[0]; len(moves) != 2 || m.StackID != 1 || m.Name != "web" || m.FromWorker != 100 || m.ToWorker != 300 || m.ToName != "w3" || len(m.EphemeralVolumes) != 0 {
 		t.Errorf("planned moves %+v", moves)
 	}
 
@@ -75,8 +75,12 @@ func TestPlanMoveStatelessStillBlocksUnmovable(t *testing.T) {
 		want  string
 	}{
 		{"named volume", structs.Stack{ID: 2, Name: "db", ComposeYAML: sp("services:\n  db:\n    image: postgres\n    volumes: [data:/var/lib]\nvolumes:\n  data: {}\n")}, nil, "named volumes"},
-		{"bind mount", structs.Stack{ID: 2, Name: "files", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes:\n      - ./data:/data\n")}, nil, "service app mounts volumes"},
-		{"long-form bind", structs.Stack{ID: 2, Name: "files", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes:\n      - type: bind\n        source: /srv\n        target: /srv\n")}, nil, "service app mounts volumes"},
+		{"bind mount", structs.Stack{ID: 2, Name: "files", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes:\n      - ./data:/data\n")}, nil, "service app bind-mounts ./data"},
+		{"long-form bind", structs.Stack{ID: 2, Name: "files", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes:\n      - type: bind\n        source: /srv\n        target: /srv\n")}, nil, "service app bind-mounts /srv"},
+		// APL-1376: a bind mount at a spool path still blocks; so does an
+		// ephemeral-path volume labelled "false".
+		{"bind at a spool path", structs.Stack{ID: 2, Name: "spoolbind", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes:\n      - /srv/spool:/var/lib/monitor-spool\n")}, nil, "bind-mounts /srv/spool"},
+		{"spool opted out", structs.Stack{ID: 2, Name: "keep", ComposeYAML: sp("services:\n  app:\n    image: x\n    volumes: [spool:/var/lib/monitor-spool]\nvolumes:\n  spool:\n    labels:\n      lattice.ephemeral: \"false\"\n")}, nil, "named volumes: spool"},
 		{"container volume record", structs.Stack{ID: 2, Name: "legacy"}, []string{"container legacy-app mounts volumes"}, "container legacy-app mounts volumes"},
 		{"stopped on purpose", structs.Stack{ID: 2, Name: "off"}, []string{"stopped on purpose: moving it would start it"}, "stopped on purpose"},
 		{"no target", structs.Stack{ID: 2, Name: "nowhere", PlacementConstraints: sp(`{"zone":"z"}`)}, nil, "no connected worker"},
