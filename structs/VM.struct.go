@@ -46,8 +46,12 @@ type VM struct {
 	TokenRotation  *string    `json:"token_rotation"`
 	TokenRotatedAt *time.Time `json:"token_rotated_at"`
 	RotatedTokenID *int       `json:"-"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	CreatedAt      time.Time  `json:"created_at"`
+	// Origin is created (Lattice built it) or adopted (an existing Hyper-V
+	// VM Lattice marked lattice-vm:<id>, APL-1369): adopted VMs are never
+	// resized, retried or destroyed, only started, stopped and released.
+	Origin    string    `json:"origin"`
+	UpdatedAt time.Time `json:"updated_at"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // VM statuses.
@@ -60,6 +64,15 @@ const (
 	VM_DESTROYING   = "destroying"
 	VM_DESTROYED    = "destroyed"
 )
+
+// VM origins (vms.origin, migration 040).
+const (
+	VM_ORIGIN_CREATED = "created"
+	VM_ORIGIN_ADOPTED = "adopted"
+)
+
+// Adopted reports whether Lattice adopted the VM rather than built it.
+func (v *VM) Adopted() bool { return v.Origin == VM_ORIGIN_ADOPTED }
 
 // VMHoldsCapacity reports whether a VM in this status still counts as
 // allocated on its server.

@@ -127,15 +127,19 @@ type ServerUpdateStatus struct {
 
 // ServerVM is a VM the host reported in its last capacity report.
 type ServerVM struct {
-	HVID        string    `json:"hv_id"`
-	Name        string    `json:"name"`
-	State       *string   `json:"state"`
-	VCPUs       int       `json:"vcpus"`
-	StartupMB   int64     `json:"startup_mb"`
-	AssignedMB  int64     `json:"assigned_mb"`
-	LatticeVMID *int      `json:"lattice_vm_id"`
-	Managed     bool      `json:"managed"`
-	ObservedAt  time.Time `json:"observed_at"`
+	HVID        string  `json:"hv_id"`
+	Name        string  `json:"name"`
+	State       *string `json:"state"`
+	VCPUs       int     `json:"vcpus"`
+	StartupMB   int64   `json:"startup_mb"`
+	AssignedMB  int64   `json:"assigned_mb"`
+	LatticeVMID *int    `json:"lattice_vm_id"`
+	Managed     bool    `json:"managed"`
+	// IPs (guest addresses) and MACs (aa:bb:cc:dd:ee:ff) as the host last
+	// reported them; nil when its agent doesn't report them (APL-1369).
+	IPs        []string  `json:"ips"`
+	MACs       []string  `json:"macs"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
 // ServerImage is a golden image a host reported in its last host_capacity

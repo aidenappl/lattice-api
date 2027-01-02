@@ -82,7 +82,7 @@ type VMGuard func(ctx context.Context, req VMGuardRequest) error
 
 // VMService provisions and tracks VMs.
 type VMService struct {
-	HostHub         *socket.HostHub
+	HostHub         HostCommander
 	AdminHub        *socket.AdminHub
 	Unifi           *unifi.Client
 	OrchestratorURL string
@@ -92,9 +92,18 @@ type VMService struct {
 	// Rotator rotates a VM's seed token after its runner joins (nil: no
 	// rotation).
 	Rotator *TokenRotator
+	// Live is the servers' latest host_metrics (adopt reads a VM's disks and
+	// NIC MACs from it; nil: unknown).
+	Live *ServerLiveSamples
+	// AdoptWait is how long adopt and release wait for the host's answer
+	// before answering 202 (default VMAdoptWait).
+	AdoptWait time.Duration
 
 	mu        sync.Mutex
 	anomalies []healthscan.Anomaly
+	// waiters are requests waiting for a VM job's final status (job id ->
+	// channel), filled by OnJobStatus.
+	waiters map[string]chan socket.HostJobStatus
 }
 
 func (s *VMService) now() time.Time {
@@ -255,6 +264,11 @@ func fitInput(engine db.Queryable, s *structs.Server) (FitInput, *socket.HostCap
 		in.StorageFreeBytes = vmStorageFreeBytes(*s.VMStoragePath, c.Storage)
 	}
 	for _, v := range vms {
+		// An adopted VM still being adopted already runs on the host and is
+		// in the observed list: counting it as pending would count it twice.
+		if v.Adopted() {
+			continue
+		}
 		in.Pending = append(in.Pending, PendingVM{LatticeVMID: v.ID, VMSpec: VMSpec{VCPU: v.VCPU, RAMMB: v.RAMMB, DiskGB: v.DiskGB}})
 	}
 	return in, &c, nil
@@ -958,6 +972,10 @@ func (s *VMService) OnJobStatus(ctx context.Context, serverID int, j socket.Host
 	case "failed":
 		s.onFailed(ctx, vm, op, j)
 	}
+	if j.Status == "succeeded" || j.Status == "failed" {
+		// adopt and release wait for their answer (after the row changed).
+		s.notifyJob(j)
+	}
 	s.broadcast(id)
 	return true
 }
@@ -993,6 +1011,10 @@ func (s *VMService) onSucceeded(ctx context.Context, vm *structs.VM, op string, 
 		s.finishDestroy(ctx, vm)
 	case vmOpRedo:
 		s.redoCreate(ctx, vm)
+	case vmOpAdopt:
+		s.completeAdopt(ctx, vm, j)
+	case vmOpRelease:
+		s.finishRelease(ctx, vm)
 	}
 }
 
@@ -1021,6 +1043,17 @@ func (s *VMService) onFailed(ctx context.Context, vm *structs.VM, op string, j s
 		s.fail(ctx, vm, "retry could not remove the old vm: "+msg)
 	case vmOpResize:
 		s.update(ctx, vm.ID, query.VMUpdate{ClearPendingSpec: true, Error: strPtr("vm_resize failed: " + msg)})
+	case vmOpAdopt:
+		if vm.Status == structs.VM_PENDING {
+			s.failAdopt(ctx, vm, "vm_adopt failed: "+msg)
+		}
+	case vmOpRelease:
+		// No VM with that id any more: nothing carries the marker.
+		if j.Error == socket.VMErrNotFound {
+			s.finishRelease(ctx, vm)
+			return
+		}
+		s.update(ctx, vm.ID, query.VMUpdate{Error: strPtr("vm_release failed: " + msg)})
 	default:
 		s.update(ctx, vm.ID, query.VMUpdate{Error: strPtr("vm_" + op + " failed: " + msg)})
 	}
@@ -1130,6 +1163,9 @@ func ResizeDelta(cur, next VMSpec) VMSpec {
 // Resize changes a VM's vCPU, RAM or disk (disks only grow). The growth must
 // fit, checked under the server lock.
 func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, req VMSpec) (fit *FitResult, err error) {
+	if r := AdoptedRefusal(vm, "resize"); r != nil {
+		return nil, r
+	}
 	if vm.Status != structs.VM_ONLINE && vm.Status != structs.VM_STOPPED {
 		return nil, vmErr(409, "only an online or stopped vm can be resized")
 	}
@@ -1230,6 +1266,10 @@ func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, r
 // (its seed carries a revoked token), then provisioning starts over with a
 // new token and attempt number.
 func (s *VMService) Retry(ctx context.Context, actor VMActor, vm *structs.VM) error {
+	// Retry starts with vm_delete: never for a VM Lattice didn't build.
+	if r := AdoptedRefusal(vm, "retry"); r != nil {
+		return r
+	}
 	if vm.Status != structs.VM_FAILED {
 		return vmErr(409, "only a failed vm can be retried")
 	}
@@ -1269,6 +1309,9 @@ func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM, 
 	// would otherwise leave the VM stuck.
 	if vm.Status == structs.VM_DESTROYED {
 		return vmErr(409, "the vm is already destroyed")
+	}
+	if r := AdoptedRefusal(vm, "destroy"); r != nil {
+		return r
 	}
 	// Scope and ownership before anything about the VM is revealed.
 	if err := s.guard(ctx, VMGuardRequest{Op: "destroy", Actor: actor, VM: vm}); err != nil {
@@ -1389,6 +1432,7 @@ func (s *VMService) Tick(ctx context.Context) {
 		logger.WarnCtx(ctx, "vm", "reconcile: list vms failed", logger.F{"error": err})
 		return
 	}
+	s.expireAdoptions(ctx, now)
 	for i := range vms {
 		v := &vms[i]
 		if v.Status == structs.VM_PROVISIONING && v.OnlineAt == nil && v.ProvisioningAt != nil && now.Sub(*v.ProvisioningAt) > VMJoinTimeout {

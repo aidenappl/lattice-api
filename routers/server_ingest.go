@@ -133,7 +133,8 @@ func VMsFromCapacity(c socket.HostCapacity) []structs.ServerVM {
 			lvm = ParseLatticeVMID(v.Notes)
 		}
 		out = append(out, structs.ServerVM{HVID: truncate(id, 64), Name: truncate(v.Name, 255), State: hostStr(v.State),
-			VCPUs: v.VCPUs, StartupMB: v.StartupMB, AssignedMB: v.AssignedMB, LatticeVMID: lvm, Managed: lvm != nil})
+			VCPUs: v.VCPUs, StartupMB: v.StartupMB, AssignedMB: v.AssignedMB, LatticeVMID: lvm, Managed: lvm != nil,
+			IPs: CleanObservedIPs(v.IPs), MACs: CleanObservedMACs(v.MACs)})
 	}
 	return out
 }

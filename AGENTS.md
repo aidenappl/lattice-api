@@ -46,7 +46,8 @@ rows in this database.
   `db/migrations/035_server_images.sql`; see *Servers*), `servers.agent_outdated_since` (from
   `db/migrations/037_agent_outdated.sql`; see *Agent self-update and image builds*),
   `servers.maint_helper` and `maint_helper_version` (from `db/migrations/039_maint_helper.sql`; see
-  *The SYSTEM maintenance helper*), and the log/metric tables.
+  *The SYSTEM maintenance helper*), `vms.origin` and `server_vms_observed.ips`/`macs` (from
+  `db/migrations/040_vm_origin.sql`; see *Adopting existing VMs*), and the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -193,7 +194,7 @@ All commands go through the `dev` CLI (`Devfile.yaml`).
   self-update path. `go test ./...` does not require Docker. The opt-in integration tests
   (`//go:build integration`: `query/log_scope_integration_test.go`,
   `query/container_log_volume_integration_test.go`, `query/servers_integration_test.go`,
-  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `query/vm_token_rotation_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `routers/server_ops_move_integration_test.go`, `routers/maint_helper_integration_test.go`, `partitions/partitions_integration_test.go`)
+  `query/server_metrics_integration_test.go`, `query/vms_integration_test.go`, `query/vm_token_rotation_integration_test.go`, `routers/vm_agent_guard_integration_test.go`, `routers/server_ops_move_integration_test.go`, `routers/maint_helper_integration_test.go`, `query/vm_adopt_integration_test.go`, `routers/vm_adopt_integration_test.go`, `partitions/partitions_integration_test.go`)
   need a throwaway MariaDB named by `LATTICE_TEST_DSN` and skip without it (see *Verification*).
   **CI does not run them**; run them yourself when you touch what they cover. There is no
   `tbtest`/fixtures wiring here.
@@ -805,7 +806,9 @@ absence, so runner and API can be deployed in either order. The `db_*` payload-l
 
 A **server** is a physical host (Windows Server + Hyper-V first) running
 [`lattice-host`](https://github.com/aidenappl/lattice-host), a **read-only** agent. Workers may
-later run as VMs on a server (`workers.server_id`, filled in by phase 3). Everything here is inert
+run as VMs on a server: `workers.server_id` (in the worker JSON as `server_id`, null when the worker
+is on no server) is set when Lattice creates the VM or adopts an existing one, and cleared when an
+adopted VM is released. Everything here is inert
 until a host enrols: no background loop, no cron, no change to existing routes.
 
 **Enrolment:** a signed-in admin mints a join token (`POST /admin/servers/join-tokens`, plaintext
@@ -855,7 +858,7 @@ both together, and tell the other side first). Same envelope as the worker proto
 | host → API | `host_inventory` | stored whole in `server_inventory.data` |
 | host → API | `host_health` | upsert per check key into `server_health_checks`; unknown status → `unknown` |
 | host → API | `host_updates` | pending set replaces `server_updates` pending rows; history inserted once per (update, installed_at); status → `server_update_status` |
-| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017); `maint_helper` and `maint_helper_version` go to `servers` (APL-931, `MaintHelperFromCapacity`: an unknown value or an older agent's absent one is NULL, the version only while `present`, at most 32 chars) |
+| host → API | `host_capacity` | stored whole in `server_capacity`; VM list replaces `server_vms_observed` (managed = `lattice_vm_id` or Notes `lattice-vm:<id>`; per VM `ips[]` and `macs[]` from lattice-host v0.0.18, cleaned by `CleanObservedIPs`/`CleanObservedMACs` and stored as JSON, NULL when an older agent omits them, APL-1369); `images[]` (name, os, version, path, sha256, size_bytes, built_at) replaces `server_images` (APL-1017); `maint_helper` and `maint_helper_version` go to `servers` (APL-931, `MaintHelperFromCapacity`: an unknown value or an older agent's absent one is NULL, the version only while `present`, at most 32 chars) |
 | host → API | `host_job_status` | logged as Monitor `server.job_status`; a job id `vm-<id>-<op>-<rand>` also drives that VM (APL-930), `srvop-…` a patch/rearm run (APL-931), `srvjob-<plan uuid>` an agent update or image build (APL-1024) |
 | API → host | `host_refresh` `{what}` | `what` ∈ inventory, health, updates, capacity. Built with `socket.NewCommand` |
 | API → host | `vm_create` | `{job_id, lattice_vm_id, name, vcpus, ram_mb, disk_gb, image, vswitch, mac, vlan_id?, storage_path?, seed{user_data, meta_data, network_config?}, keep_on_failure?, start_delay_s?}`; steps clone_image → resize_disk → seed_iso → new_vm → configure → start; success detail `{hv_id, vm_name, mac, vhd_path, dir}` |
@@ -863,13 +866,15 @@ both together, and tell the other side first). Same envelope as the worker proto
 | API → host | `vm_stop` | `{job_id, lattice_vm_id, timeout_s?, force?}` |
 | API → host | `vm_resize` | `{job_id, lattice_vm_id, vcpus?, ram_mb?, disk_gb?, timeout_s?}` (disks only grow) |
 | API → host | `vm_console` | `{job_id, lattice_vm_id, lines?}` → succeeded detail `{lines[], truncated}` |
+| API → host | `vm_adopt` | lattice-host v0.0.17+: `{job_id, hv_id, lattice_vm_id}` writes the `lattice-vm:<id>` marker into the VM's Notes (nothing else changes); succeeded detail `{hv_id, state, already_adopted}`; failed `vm_already_adopted` (detail `other_lattice_vm_id`), `vm_not_found`, `bad_request` |
+| API → host | `vm_release` | lattice-host v0.0.17+: `{job_id, hv_id, lattice_vm_id}` removes that marker; `vm_not_found` counts as released |
 | API → host | `host_update` | module `agent.update`: `{job_id, version, allow_downgrade?}`; steps downloading → verifying → swapping → restarting; the final `succeeded` (step restarting, detail `{version, from_version, starts}`) comes from the **new** agent after it reconnects; failures `update_rolled_back`, `update_interrupted`, `checksum_mismatch`, `version_mismatch`, `downgrade_refused`, `install_dir_not_writable`, `restart_not_armed`, `not_a_service`, `swap_failed`, `vm_busy` |
 | API → host | `image_build` | module `images.build`: `{job_id, image, runner_ref?}` (`ubuntu-2404`; `latest` or vX.Y.Z); step `build`, detail `{line, minutes, state}` at most every 15 s; succeeded `{image, version, build_dir, runner_ref, minutes}`; failed `image_build_failed` `{message, console}` |
 
 `socket/host_protocol.go` mirrors lattice-host's `protocol/` field for field (note `vcpus` on the
 wire; REST says `vcpu`): change both together, through the lattice-host owner. VM command errors:
 `module_not_writable`, `bad_request`, `vm_not_managed`, `vm_not_found`, `image_not_found`,
-`step_failed`, `vm_busy`. Maintenance (`updates_install`, `licence_rearm`, `host_reboot`) is
+`step_failed`, `vm_busy`, `vm_already_adopted`. Maintenance (`updates_install`, `licence_rearm`, `host_reboot`) is
 described under *Server patching*, `host_update` and `image_build` under *Agent self-update and
 image builds*. A host
 refuses a command for a module not in its `writable_modules` with `host_job_status` failed,
@@ -1000,17 +1005,67 @@ Inert until someone plans a VM.
   `vm_delete` first, since the old seed carries a revoked token, then provisioning with attempt+1),
   destroy (409 with `data.stacks` while the VM's worker has active stacks; otherwise `vm_delete`,
   then the worker and its tokens are deactivated and the UniFi client forgotten; `vm_not_found`
-  counts as deleted). Every write is audited (`resource_type: vm`).
+  counts as deleted). Every write is audited (`resource_type: vm`). An **adopted** VM (below) is
+  started and stopped like any other, but destroy, resize and retry answer `409`, `error_code 4115`
+  `vm_adopted`.
 - **Reconcile** (`VMService.Run`, every minute): the join timeout, drift between `vms` and the
   connected host's observed VMs (`vms.drift`: missing on host, power state, vCPU), orphans (host
   VMs marked `lattice-vm:<id>` no live VM owns) as `vm_drift`/`vm_orphan` entries in
   `GET /admin/anomalies`, and purging unused plans older than a day.
 - **Monitor events**: `vm.plan`, `vm.create`, `vm.failed`, `vm.destroy`, plus `vm.joined`,
-  `vm.drift`, `vm.token_rotated`, `vm.token_rotate_failed` (P3) and `vm.token_rotate_unsupported`.
+  `vm.drift`, `vm.token_rotated`, `vm.token_rotate_failed` (P3) and `vm.token_rotate_unsupported`;
+  for adopted VMs `vm.adopted`, `vm.adopt_failed` and `vm.released`.
 - **Guard:** `VMService.Guard(ctx, VMGuardRequest)` runs before every operation (create and
   resize call it again inside their locked transaction, with the fit and the server's budgets).
   `VMActor` carries the user, the API token id and scopes, and `X-Agent-Session`. Production uses
   `AgentControls.Guard` (*Agent controls* below).
+
+### Adopting existing VMs (APL-1369)
+
+Hyper-V VMs Lattice did not build (the fleet's hand-made worker VMs, domain controllers, …) can be
+brought under management without touching them, and let go again. `routers/vm_adopt.go`
+(`VMService.Adopt`, `Release`, the matching and hardware helpers), queries in `query/vms.query.go`,
+migration 040 (`vms.origin ENUM('created','adopted')`, default `created`; `server_vms_observed.ips`
+and `macs` JSON). Needs lattice-host v0.0.17+ (`vm_adopt`/`vm_release`); v0.0.18+ reports the
+per-VM IPs and MACs adopt prefers.
+
+- **Adopt** — `POST /admin/servers/{id}/vms/{hv_id}/adopt {worker_id?, reason}`, **session admin
+  only** (`RequireSessionAdmin`, pinned by `TestVMRoutesAreScopeGated`). The VM must be in the
+  server's `server_vms_observed` (404), the server connected with `hyperv` writable, and the VM not
+  already managed (409 `data.vm_id`) nor carrying another `lattice-vm:<id>` marker (409). The row is
+  built from the observation: name, vCPU, RAM (`startup_mb`), **MAC** (the capacity's first `macs`
+  entry, else the first NIC of the latest `host_metrics` sample; 409 "retry in a minute" when
+  neither has one; 409 when another VM row holds it), **disk** (Σ the disks' `max_bytes` in that
+  sample, rounded up to GiB; 0 when unknown), `image: "adopted"`, a fresh `plan_id`, status
+  `pending`, step `adopting`. **Worker:** an explicit `worker_id` (the UI's picker, the main path)
+  must be active and on no other live VM (409). Omitted, `MatchAdoptWorker` looks at active workers
+  on no live VM: one whose `ip_address` is among the VM's reported `ips` wins; only when none
+  matches by IP is the name tried (`NormalizeAdoptName` of the VM name against the worker's name and
+  its hostname's first label: lower case, `aplb ` and `-worker`/` worker` dropped, spaces, dashes and
+  underscores collapsed, so "APLB Worker 1" meets `worker-1` and "Geo" meets `geo-worker`). Exactly
+  one candidate binds; none or several (`by: "ambiguous"`, `candidates`) binds none. The IP is the
+  bound worker's `ip_address`, else the first reported IPv4. Then `vm_adopt` is sent and the route
+  waits up to 30 s (`VMAdoptWait`): **201** `{vm, worker_match {worker_id, by}, done: true,
+  revived}` once the host succeeded (status `online` or `stopped` from the reported power state,
+  `workers.server_id` bound, event `vm.adopted`); **202** `done: false` while it has not answered
+  (the answer is applied when it comes; `VMService.Tick` fails an adopt unanswered after 10 min);
+  the host's refusal as 409 (`vm_already_adopted`, `data.other_lattice_vm_id`), 404
+  (`vm_not_found`) or 502. A failed adopt leaves the row `destroyed`, `destroy_reason: "adopt
+  failed"`, event `vm.adopt_failed`. **Adopting again** (after a release or a failure) revives that
+  same row (`revived: true`), so the id, the marker and the MAC stay one row's.
+- **Release** — `POST /admin/vms/{id}/release {reason?}`, session admin (and `RequireVMScope`
+  destroy like every `/vms` route). Adopted VMs only (409 for created ones: destroy them), not while
+  still `pending`. Sends `vm_release` (removes the marker; `vm_not_found` counts as released) and
+  waits like adopt: 200 with the VM, 202 while unanswered. Then the row is `destroyed` with
+  `destroy_reason: "released"`, `workers.server_id` is cleared and `vm.released` is emitted. The
+  Hyper-V VM, the worker, its tokens and its stacks are untouched.
+- **What Lattice never does to an adopted VM:** destroy, resize or retry (`409`, `error_code 4115`,
+  `data.code vm_adopted`, `data {vm_id, op}`): its disks and configuration are not Lattice's. Start
+  and stop work as for created VMs. An adopted VM's runner never takes the join/seed-token path
+  (`GetJoiningVMByWorker` skips `origin = 'adopted'`), and the fit skips a pending adopted VM (the
+  host already lists it).
+- Every adopt and release is audited (`resource_type: vm`, actions `adopt`/`release`, with
+  `result` requested/adopted/released/failed, `worker_match`, `revived`, `reason`).
 
 ### Server patching and licence rearm (APL-931)
 
@@ -1024,12 +1079,18 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   {server_ids}` for a rolling run): the updates to install (or the licence and rearms left),
   `managed_vms` with their host state, the `workers` that go down (bound by `workers.server_id` or
   living on the server's VMs) with their active stacks and managed databases, and for each stack
-  `movable`, `reasons` (named volumes, mounted volumes, no fitting target) and `targets` (connected
+  `movable`, `reasons` (named volumes holding data, bind mounts, no fitting target),
+  `ephemeral_volumes` (named volumes recreated empty when it moves, `[]` when none; see *Ephemeral
+  volumes* below) and `targets` (connected
   active workers on **another** server meeting its placement constraints). In a rolling run a target
   on another server of the same run is flagged `in_rolling_set`, and a stack whose only targets are
   there gets `only_targets_in_rolling_set`, so both servers are never planned down together.
   `unmanaged_vms` are VMs Lattice does not manage: `host_reboot` does not consider them and they go
-  down with the host, so a running one sets `requires_unmanaged_ack`. `estimated_downtime` is rough
+  down with the host, so a running one sets `requires_unmanaged_ack`. **Adopted VMs** (APL-1369)
+  are managed VMs: each `managed_vms` entry carries `origin` (`created` \| `adopted`), the worker on
+  an adopted VM goes down exactly like one on a created VM (and `move_stateless` drains its stacks
+  the same way), and adopted VMs with no worker are named in `going_down_vms` (sorted). Unmanaged
+  VMs are unchanged. `estimated_downtime` is rough
   (VM shutdown + install/rearm + reboot + VM start). `blockers` lists every reason it cannot run;
   `ready` is no blockers. A plan lives 15 minutes and runs once. The plan carries the server's
   `maint_helper`: **`missing` is a blocker** (every host step of a patch or rearm needs an
@@ -1048,10 +1109,12 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   reported none). **Target rule** (`ChooseMoveTarget`): among the stack's `targets` (connected,
   active, on another server, meeting its placement constraints) and never one `in_rolling_set`, the
   most `free_memory_mb`; no metrics ranks last; a tie goes to the lowest `worker_id`
-  (deterministic). A stack moves only if `movable`: its compose has **no named volumes and no bind
-  or volume mounts** (labels can't override this), none of its containers' records mount volumes,
-  it has no stack volumes, it is not stopped on purpose (moving would start it), and it has a
-  target. Anything else (and every managed database) is still a blocker: `"stack <name> is on
+  (deterministic). A stack moves only if `movable`: its compose has **no bind mounts and no named or
+  anonymous volumes except ephemeral ones** (below), its containers' records mount only ephemeral
+  volumes, its stack volume rows are ephemeral, it is not stopped on purpose (moving would start
+  it), and it has a target. A stack that will move with ephemeral volumes gets `move_note: "moves
+  (ephemeral volumes recreated empty)"` (`EphemeralMoveNote`). Anything else (and every managed
+  database) is still a blocker: `"stack <name> is on
   worker <worker> and can't be moved automatically (<reasons>): move it by hand first"`, and the run
   answers `409` exactly as without the flag (`data.refusals`, plus `data.move_stateless`).
   - **At run time** the run starts with step `move_stacks` (`RunSteps(kind, true)`), **before
@@ -1069,12 +1132,31 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   - **A failed move** stops the moves and ends the run `failed_blocked` (P2) with **no host command
     sent and maintenance never turned on** (`report.maintenance_left_on: false`). Stacks already
     moved stay moved and are never moved back: `report.moved_stacks` lists them
-    (`[{stack_id, name, from_worker_id, to_worker_id, to_worker_name, deployment_id, status:
-    "moved"}]`) and `report.move_failed` the failure (`stage`: `precheck` (source or target not
+    (`[{stack_id, name, from_worker_id, to_worker_id, to_worker_name, ephemeral_volumes?,
+    deployment_id, status: "moved"}]`) and `report.move_failed` the failure (`stage`: `precheck` (source or target not
     connected; nothing touched), `set_worker`, `deploy`, `wait_deployed` or `remove_old`; `error`;
     `worker_reverted`). Only a deploy that was refused or ended `failed`/`rolled_back` sets the
     stack's `worker_id` back to the source (its old containers still run there; nothing is
     redeployed); a deployment still in flight at the timeout is left on the target.
+  - **Ephemeral volumes** (APL-1376, `routers/ephemeral_volumes.go`, `ClassifyStackVolumes`, pure
+    and table-tested). Some named volumes hold only data that may be lost: go-monitor spools (unsent
+    telemetry) and build caches. A named volume is ephemeral when its **top-level compose entry**
+    has the label `lattice.ephemeral: "true"` (map form, or list form `lattice.ephemeral=true`);
+    without the label, when **every** mount of it targets `/var/lib/monitor-spool`, `/app/spool` or
+    a path ending in `/.next/cache` (`DefaultEphemeralTargets`, `IsDefaultEphemeralTarget`; the
+    target is `path.Clean`ed). The label `"false"` opts a volume out of that rule; any other value
+    is a blocker (`volume <name>: lattice.ephemeral must be "true" or "false"`). **Always
+    blocking:** bind mounts (short `./x:/y`, `/x:/y`, `~`, `${VAR}` sources, or long `type: bind`),
+    even at a spool path; external volumes, even labelled; anonymous volumes outside the rule; a
+    volume also mounted at a non-ephemeral path (`named volumes: <names>`). `tmpfs` mounts and
+    unused top-level volumes never block. Container records (`containers.volumes`, `{source:
+    "target[:mode]"}`) and stack volume rows (`name`, `mount_path`) are judged by the same labels
+    (`RecordMountBlockers`, `StackVolumeRowEphemeral`). A moved stack's volumes are created empty
+    on the target by the deploy; the source worker keeps its copy (the old containers are removed,
+    the volumes are not), so a spool left there is sent if the stack ever moves back. The
+    `move_stack` step detail, the `server.patch.move.*` events and `report.moved_stacks` carry
+    `ephemeral_volumes`. Cache volumes at other paths (e.g. `sites-cache` at `/var/cache/sites`)
+    need the label.
   - While a stack moves, and for 30 minutes after, the source worker's `container_status` and
     `container_sync` reports about that stack are ignored (`StackMovedAwayFrom`): the old and new
     containers share names, and the old one's removal must not mark the new one stopped.
@@ -1249,6 +1331,7 @@ host safety.
 | 400 | 4112 | `image_not_found` | `server_id` (null for `"auto"`), `image`, `available_images` (people too) |
 | 409 | 4113 | `plan_expired` | server patch/rearm run routes (people only): `reason` (`expired` \| `used`), `plan_id`, `operation_id`, `server_id`, `status`, `expires_at` |
 | 409 | 4114 | `maint_helper_missing` | server patch/rearm run routes (people only): `servers` (`server_id`, `name`), `refusals`, `move_stateless` |
+| 409 | 4115 | `vm_adopted` | destroy, resize and retry of an adopted VM (people too): `vm_id`, `op` |
 
 | Env var | Default | |
 |---|---|---|
@@ -1809,7 +1892,7 @@ Built directly from the registrations in `main.go`. `[E]` = wrapped in `RequireE
 
 | Method | Path | Handler |
 |--------|------|---------|
-| GET / POST | `/workers` | `HandleGetWorkers` / `HandleCreateWorker` `[E]` |
+| GET / POST | `/workers` | `HandleGetWorkers` / `HandleCreateWorker` `[E]` (each worker carries `server_id`, null off-server) |
 | GET / PUT / DELETE | `/workers/{id}` | `HandleGetWorker` / `HandleUpdateWorker` `[E]` / `HandleDeleteWorker` `[E]` |
 | GET / POST | `/workers/{id}/tokens` | `HandleGetWorkerTokens` / `HandleCreateWorkerToken` `[E]` |
 | GET | `/workers/{id}/metrics` | `HandleGetWorkerMetrics`. Without `?range=`: the newest `?limit=` raw samples. With `?range=` (1h/6h/24h/7d): `query.ListMetricsBucketed` — the **whole window** in ~300 time buckets (gauges averaged, capacities/counters max, `recorded_at` = newest sample in the bucket), newest first, same `WorkerMetrics` shape. (It used to return the newest 500 raw rows, which only reached back ~80 min.) |
@@ -2026,7 +2109,9 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/vms` | `VMService.HandleCreateVM` `[A]` `{plan_id, reason, ref?}` (`ref` required for tokens); 201, or 200 with the same VM on a repeat |
 | GET | `/vms/{id}` | `HandleGetVM` — status, step, steps, error, drift, redacted console tail |
 | POST | `/vms/{id}/start`, `/stop`, `/resize`, `/retry` | `VMService.Handle*VM` `[A]` |
-| DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]` `?reason=` (required for tokens; stored as `vms.destroy_reason`, in audit and `vm.destroy`); 409 `data.stacks` when its worker has stacks |
+| DELETE | `/vms/{id}` | `VMService.HandleDestroyVM` `[A]` `?reason=` (required for tokens; stored as `vms.destroy_reason`, in audit and `vm.destroy`); 409 `data.stacks` when its worker has stacks; 409 4115 for an adopted VM |
+| POST | `/servers/{id}/vms/{hv_id}/adopt` | `VMService.HandleAdoptVM` — session admin `{worker_id?, reason}` → 201 `{vm, worker_match, done, revived}`, 202 while the host hasn't answered (see *Adopting existing VMs*) |
+| POST | `/vms/{id}/release` | `VMService.HandleReleaseVM` — session admin `{reason?}`, adopted VMs only → 200 the VM (`destroy_reason: released`), 202 while the host hasn't answered |
 
 Public: `POST /api/hosts/join` (join token; rate-limited like `/auth/login`, CSRF-exempt) and
 `GET /install/host` (the PowerShell installer, rate-limit-exempt like `/install/runner`).
@@ -2570,6 +2655,9 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-930: VM seed-token rotation columns (038) and the unfinished-rotation lookup
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run TestVMTokenRotationColumns -v ./query/
+# APL-1369: adopted rows (040), observed ips/macs, the adopt/release flow against a fake host
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
+  go test -tags integration -run 'TestAdoptedVMLifecycle|TestServersSnapshots|TestAdoptAndReleaseFlow' -v ./query/ ./routers/
 docker rm -f lattice-it-db
 ```
 

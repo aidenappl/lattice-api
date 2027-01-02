@@ -16,8 +16,13 @@ type Worker struct {
 	Labels          *string    `json:"labels"`
 	PendingAction   *string    `json:"pending_action"`
 	Active          bool       `json:"active"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	InsertedAt      time.Time  `json:"inserted_at"`
+	// ServerID is the server whose VM the worker runs on (workers.server_id:
+	// set when a Lattice-created VM is created and its runner joins, or when
+	// a VM is adopted; cleared on release). Nil for a worker Lattice has not
+	// placed on a server.
+	ServerID   *int      `json:"server_id"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	InsertedAt time.Time `json:"inserted_at"`
 }
 
 type WorkerToken struct {
