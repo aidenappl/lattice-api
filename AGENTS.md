@@ -47,7 +47,10 @@ rows in this database.
   `db/migrations/037_agent_outdated.sql`; see *Agent self-update and image builds*),
   `servers.maint_helper` and `maint_helper_version` (from `db/migrations/039_maint_helper.sql`; see
   *The SYSTEM maintenance helper*), `vms.origin` and `server_vms_observed.ips`/`macs` (from
-  `db/migrations/040_vm_origin.sql`; see *Adopting existing VMs*), and the log/metric tables.
+  `db/migrations/040_vm_origin.sql`; see *Adopting existing VMs*),
+  `server_operations.accept_stateful_downtime` (from
+  `db/migrations/041_server_ops_accept_downtime.sql`; see *Server patching and licence rearm*), and
+  the log/metric tables.
 
   ⚠️ **When you add a table to this list, add the `migrate()` call in the same change.**
   `sso_sessions` was once listed here before any migration created it, and every read of it
@@ -1051,9 +1054,10 @@ per-VM IPs and MACs adopt prefers.
 ### Server patching and licence rearm (APL-931)
 
 `routers/server_patch_plan.go` (pure planner), `routers/server_ops.go` (`ServerOps`, the run) and
-`routers/HandleServerOps.router.go`, stack moves in `routers/stack_moves.go`; table
-`server_operations` (migration 034: plan, status, current `step`, JSON `steps` log, `report`;
-migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdmin`, pinned by
+`routers/HandleServerOps.router.go`, stack moves in `routers/stack_moves.go`, move targets and
+accepted downtime in `routers/move_assign.go`; table `server_operations` (migration 034: plan,
+status, current `step`, JSON `steps` log, `report`; migration 036 adds `move_stateless`, 041
+`accept_stateful_downtime`). **Session admin only** (`RequireSessionAdmin`, pinned by
 `TestVMRoutesAreScopeGated`): no API token, so no agent or MCP tool, plans or runs one.
 
 - **Plan** (`POST /admin/servers/{id}/patch/plan`, `/rearm/plan`, or `POST /admin/servers/patch/plan
@@ -1085,21 +1089,48 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   `{"move_stateless": true}` (single-server plan routes; the rolling plan takes it in its body
   next to `server_ids`), and run with `"move_stateless": true` in the run body. The plan response
   carries top-level `move_stateless` and each plan `move_stateless`; every stack gets `will_move`
-  (bool) and, when true, `move_target` (`{worker_id, worker_name, server_id, free_memory_mb}`);
-  every entry of `targets` carries `free_memory_mb` (latest worker metrics, omitted when the worker
-  reported none). **Target rule** (`ChooseMoveTarget`): among the stack's `targets` (connected,
-  active, on another server, meeting its placement constraints) and never one `in_rolling_set`, the
-  most `free_memory_mb`; no metrics ranks last; a tie goes to the lowest `worker_id`
-  (deterministic). A stack moves only if `movable`: its compose has **no bind mounts and no named or
+  (bool) and, when true, `move_target` (`{worker_id, worker_name, server_id, free_memory_mb,
+  remaining_free_mb}`); every entry of `targets` carries `free_memory_mb` (latest worker metrics,
+  omitted when the worker reported none). **Load-aware targets** (APL-1389, `assignMoves`; before
+  it every stack took the single most-free worker, so on Sterling all 12 went to one worker):
+  - Every stack on an affected worker (flag or not) gets `memory_estimate_mb` and
+    `memory_estimate_source` (`EstimateStackMemoryMB`): `limits`, the sum over its compose
+    services of `deploy.resources.limits.memory` (else `mem_limit`) times `deploy.replicas`, used
+    only when **every** service sets one (binary units: `512m`, `1.5g`, `256MiB`; a bare number is
+    bytes); else `stats`, the sum of its containers' latest `container_metrics.mem_usage_mb`
+    (by container id, else name; `GetLatestWorkerContainerMetrics`); else `default`,
+    `DefaultStackMemoryMB` = **512**.
+  - The movable stacks are assigned greedily, **largest estimate first** (ties: lowest stack id),
+    each to the target with the **most free memory left** after the assignments before it (ties:
+    lowest `worker_id`), among its `targets` (connected, active, on another server, meeting its
+    placement constraints), never one `in_rolling_set` and never one that reported no free
+    memory. Each assignment is subtracted from that target. A rolling plan shares the arithmetic
+    (`PlanSequence`): each server's plan starts from the memory the earlier servers' moves reserve
+    (`PlanOptions.Reserved`).
+  - **No fit** is a blocker with the numbers: the stack gets `movable: false` and the reason
+    `no worker on another server has <N> MB free (the most is <M> MB on <worker>)` (`NoFitReason`),
+    or `no worker on another server reports its free memory` (`NoMemoryReason`) when no target has
+    metrics.
+  - The plan's `move_targets` lists every candidate target `{worker_id, worker_name, server_id,
+    free_memory_mb, reserved_mb, assigned_mb, remaining_free_mb, stacks}` (by worker id;
+    `remaining_free_mb` null without metrics), and `move_target.remaining_free_mb` is what the
+    target has left after that stack.
+  - **The run uses the plan's assignments**: `move_stacks` and the run route re-plan with the
+    stored plan's targets pinned (`PinnedMoves`, `PlanOptions.Pinned`) while each is still a
+    valid target, so a stack moves where the plan said even if free memory changed since.
+
+  A stack moves only if `movable`: its compose has **no bind mounts and no named or
   anonymous volumes except ephemeral ones** (below), its containers' records mount only ephemeral
   volumes, its stack volume rows are ephemeral, it is not stopped on purpose (moving would start
-  it), and it has a target. A stack that will move with ephemeral volumes gets `move_note: "moves
+  it), and it has a target with room. A stack that will move with ephemeral volumes gets `move_note: "moves
   (ephemeral volumes recreated empty)"` (`EphemeralMoveNote`). Anything else (and every managed
   database) is still a blocker: `"stack <name> is on
   worker <worker> and can't be moved automatically (<reasons>): move it by hand first"`, and the run
-  answers `409` exactly as without the flag (`data.refusals`, plus `data.move_stateless`).
+  answers `409` exactly as without the flag (`data.refusals`, plus `data.move_stateless`), unless
+  the plan accepts stateful downtime (below).
   - **At run time** the run starts with step `move_stacks` (`RunSteps(kind, true)`), **before
-    `maintenance_on` and any host command**: it re-plans with the flag, refuses on any blocker, then
+    `maintenance_on` and any host command**: it re-plans with the flag and the plan's assignments
+    pinned, refuses on any blocker (or downtime the plan did not list), then
     for each `will_move` stack in plan order (`PlannedMoves`): set `stacks.worker_id` to the target,
     deploy through the normal deploy path (`DeployHandler.DeployStack`, the code behind
     `POST /admin/stacks/{id}/deploy`; initiator `server <kind> run <op id> (move_stateless)`), wait
@@ -1109,7 +1140,8 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
     from_worker_id, to_worker_id, ...}}` and an event `server.patch.move.started` /
     `.succeeded` / `.failed` (same fields plus `operation_id`, `plan_id`, `kind`, `server_id`;
     failed adds `stage`, `error`, `deployment_id`, `worker_reverted`). The later `drain_check`
-    re-plans **without** the flag, so anything left (or added since) blocks.
+    re-plans **without** the flag, so anything left (or added since) blocks, or, with
+    `accept_stateful_downtime`, must be in the plan's `downtime`.
   - **A failed move** stops the moves and ends the run `failed_blocked` (P2) with **no host command
     sent and maintenance never turned on** (`report.maintenance_left_on: false`). Stacks already
     moved stay moved and are never moved back: `report.moved_stacks` lists them
@@ -1141,11 +1173,35 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   - While a stack moves, and for 30 minutes after, the source worker's `container_status` and
     `container_sync` reports about that stack are ignored (`StackMovedAwayFrom`): the old and new
     containers share names, and the old one's removal must not mark the new one stopped.
+- **`accept_stateful_downtime`** (opt-in, APL-1388; session admin like every plan and run). Once
+  every worker VM is adopted, a server with managed databases or stacks that can't move (data
+  volumes, a kumo spool) can never drain. Every plan lists what stays on its workers and goes down
+  with the server in `downtime` (`[]` when none): `{kind: "stack" | "database", name, stack_id?
+  (stacks), worker_id, worker (name), why}` (`why`: the stack's reasons joined by `; `, `the plan
+  does not move stacks (move_stateless is off)`, or `managed database: it goes down with the
+  server`), and `requires_downtime_ack` is true when it is non-empty (like
+  `requires_unmanaged_ack`, whatever the flag). **Without the flag** each entry is also a blocker
+  with the texts above (unchanged behaviour). **With it** (`?accept_stateful_downtime=true` or body
+  `{"accept_stateful_downtime": true}` on the single-server plan routes, or in the rolling plan
+  body next to `server_ids`) they are not blockers: `vm_shutdown` stops their VMs and `vm_start`
+  starts them again as for any run; `report.downtime` records them. Other blockers are unchanged.
+  The plan response echoes top-level `accept_stateful_downtime` and each plan
+  `accept_stateful_downtime`. **The flag is part of the plan**: it is stored on the operation when
+  planned (`server_operations.accept_stateful_downtime`, migration 041), and a run must send the
+  same `accept_stateful_downtime` or gets `409`, `error_code 4116`, `data {code: "plan_mismatch",
+  field: "accept_stateful_downtime", planned, requested, plan_id, operation_id, server_id}`
+  (`PlanMismatch`): a run can neither add nor drop it without planning again. The run route,
+  `move_stacks` and `drain_check` refuse when the fresh plan would take down anything the stored
+  plan's `downtime` did not list (`DowntimeRefusal`: `these would go down with the server but the
+  accepted plan did not list them: database GEODB on worker geo-worker: plan again`; matched by
+  stack id, or database name and worker).
 - **Run** (`POST /admin/servers/{id}/patch {plan_id, confirm_name, ack_unmanaged_vms?,
-  move_stateless?}`, same for `/rearm`; rolling `POST /admin/servers/patch {rolling_id,
-  confirm_names[], ack_unmanaged_vms?, move_stateless?}`): `move_stateless` is stored on the
-  operation (`server_operations.move_stateless`, in the operation JSON) so a rolling run's queued
-  servers move theirs too. It re-plans fresh and refuses on any blocker, a missing ack, a wrong
+  move_stateless?, accept_stateful_downtime?}`, same for `/rearm`; rolling `POST /admin/servers/patch
+  {rolling_id, confirm_names[], ack_unmanaged_vms?, move_stateless?, accept_stateful_downtime?}`):
+  `move_stateless` is stored on the operation (`server_operations.move_stateless`, in the operation
+  JSON) so a rolling run's queued servers move theirs too; `accept_stateful_downtime` must match the
+  plan's (`4116 plan_mismatch`, checked after `4113`). It re-plans fresh (a rolling run's servers
+  in order, with the stored assignments pinned) and refuses on any blocker, unlisted downtime, a missing ack, a wrong
   server name, or **another patch or rearm running or queued anywhere** (one at a time across the
   fleet), or an agent update or image build on one of its servers. `StartServerOperations` claims
   the first server and queues a rolling run's others in one statement, storing `ack_unmanaged_vms`
@@ -1313,6 +1369,7 @@ host safety.
 | 409 | 4113 | `plan_expired` | server patch/rearm run routes (people only): `reason` (`expired` \| `used`), `plan_id`, `operation_id`, `server_id`, `status`, `expires_at` |
 | 409 | 4114 | `maint_helper_missing` | server patch/rearm run routes (people only): `servers` (`server_id`, `name`), `refusals`, `move_stateless` |
 | 409 | 4115 | `vm_adopted` | destroy, resize and retry of an adopted VM (people too): `vm_id`, `op` |
+| 409 | 4116 | `plan_mismatch` | server patch/rearm run routes (people only): the run's `accept_stateful_downtime` differs from the plan's: `field`, `planned`, `requested`, `plan_id`, `operation_id`, `server_id` |
 
 | Env var | Default | |
 |---|---|---|
@@ -2071,9 +2128,9 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | POST | `/servers/{id}/snoozes` | `HandleCreateServerSnooze` — session editor (`RequireSessionEditor`) |
 | DELETE | `/servers/{id}/snoozes/{snooze_id}` | `HandleDeleteServerSnooze` — session editor |
 | PUT/DELETE | `/servers/{id}/maintenance` | `ServerHandler.HandleSetServerMaintenance` — session editor |
-| POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin; `?move_stateless=true` or body `{move_stateless}` |
-| POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?, move_stateless?}`; 409 `data.refusals`; 409 `4113 plan_expired` |
-| POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids, move_stateless?}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?, move_stateless?}` — session admin; 409 `4113 plan_expired` |
+| POST | `/servers/{id}/patch/plan`, `/servers/{id}/rearm/plan` | `ServerOps.HandlePlanPatch` / `HandlePlanRearm` — session admin; `?move_stateless=true&accept_stateful_downtime=true` or body `{move_stateless, accept_stateful_downtime}` |
+| POST | `/servers/{id}/patch`, `/servers/{id}/rearm` | `ServerOps.HandleRunPatch` / `HandleRunRearm` — session admin `{plan_id, confirm_name, ack_unmanaged_vms?, move_stateless?, accept_stateful_downtime?}`; 409 `data.refusals`; 409 `4113 plan_expired`; 409 `4116 plan_mismatch` |
+| POST | `/servers/patch/plan`, `/servers/patch` | rolling: `{server_ids, move_stateless?, accept_stateful_downtime?}` / `{rolling_id, confirm_names[], ack_unmanaged_vms?, move_stateless?, accept_stateful_downtime?}` — session admin; 409 `4113 plan_expired`; 409 `4116 plan_mismatch` |
 | GET | `/servers/operations`, `/servers/operations/{op_id}` | `HandleListServerOperations` (`?server_id`, `?status=a,b`, `?kind=a,b`) / `HandleGetServerOperation` |
 | POST | `/servers/{id}/agent/update` | `TrackedOps.HandleAgentUpdate` — session admin `{version?, allow_downgrade?}` → the `agent_update` operation; 409 `data.reason` |
 | POST | `/servers/{id}/images/build` | `TrackedOps.HandleImageBuild` — session admin `{image, runner_ref?}` → the `image_build` operation; 409 `data.reason` |
@@ -2624,9 +2681,10 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-929: agent guard against real tables (kill switch, quota, rate limit, host share, circuit)
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run TestAgentGuardWithDB -v ./routers/
-# APL-931: server operations, move_stateless runs (fake host and mover), 4113 plan_expired
+# APL-931: server operations, move_stateless runs (fake host and mover), 4113 plan_expired;
+# APL-1388/1389: accept_stateful_downtime (041, 4116 plan_mismatch), pinned move targets
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
-  go test -tags integration -run 'TestServerOperationsWithDB|TestPatchRun|TestRunRoutes' -v ./routers/
+  go test -tags integration -run 'TestServerOperationsWithDB|TestPatchRun|TestRunRoutes|TestPlanRoutes' -v ./routers/
 # APL-931: maint_helper ingest and server detail (039), 4114 maint_helper_missing
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run MaintHelper -v ./routers/

@@ -15,7 +15,9 @@ import (
 // a managed database (the operator moves them first). With move_stateless the
 // run moves each movable stack to its chosen target (move_target) before
 // maintenance, and only the stacks it can't move (and managed databases)
-// still block.
+// still block. Targets are load-aware (APL-1389, move_assign.go). What stays
+// is listed in downtime; with accept_stateful_downtime (APL-1388) it goes
+// down with the server instead of blocking.
 
 // Operation kinds.
 const (
