@@ -237,6 +237,7 @@ func TestPlanAdoptedVMs(t *testing.T) {
 	in.Workers = append(in.Workers, PlanInputWorker{ID: 102, Name: "worker-1", ServerID: ip(1), Active: true, Connected: true})
 	in.BoundWorkers = append(in.BoundWorkers, 102)
 	in.Stacks[102] = []structs.Stack{{ID: 9, Name: "api", ComposeYAML: sp("services:\n  api:\n    image: nginx\n")}}
+	in.Workers[3].FreeMemoryMB = fp(4096) // w3: a move needs a target that reports room (APL-1389)
 	in.MoveStateless = true
 	p := BuildServerOpPlan(in)
 

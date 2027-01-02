@@ -42,6 +42,9 @@ type PlanTarget struct {
 	InRollingSet bool `json:"in_rolling_set,omitempty"`
 	// FreeMemoryMB is the worker's last reported free memory (nil: none).
 	FreeMemoryMB *float64 `json:"free_memory_mb,omitempty"`
+	// RemainingFreeMB (move_target only) is the free memory left on it
+	// after this stack and the ones the plan assigned before it (APL-1389).
+	RemainingFreeMB *float64 `json:"remaining_free_mb,omitempty"`
 }
 
 // PlanStack is an active stack on an affected worker.
@@ -65,6 +68,10 @@ type PlanStack struct {
 	// MoveNote is EphemeralMoveNote when it will move with ephemeral
 	// volumes.
 	MoveNote string `json:"move_note,omitempty"`
+	// MemoryEstimateMB is what the move plan counts it as (APL-1389), from
+	// MemoryEstimateSource: limits, stats or default.
+	MemoryEstimateMB     int    `json:"memory_estimate_mb"`
+	MemoryEstimateSource string `json:"memory_estimate_source"`
 }
 
 // PlanWorker is a worker that goes down with the server.
@@ -110,15 +117,18 @@ type PlanEstimate struct {
 
 // ServerOpPlan is what a run will do and what blocks it.
 type ServerOpPlan struct {
-	Kind           string              `json:"kind"`
-	MoveStateless  bool                `json:"move_stateless"`
-	ServerID       int                 `json:"server_id"`
-	ServerName     string              `json:"server_name"`
-	Updates        []PlanUpdate        `json:"updates"`
-	RebootRequired bool                `json:"reboot_required"`
-	Licence        *socket.HostLicence `json:"licence,omitempty"`
-	ManagedVMs     []PlanVM            `json:"managed_vms"`
-	Workers        []PlanWorker        `json:"workers"`
+	Kind          string `json:"kind"`
+	MoveStateless bool   `json:"move_stateless"`
+	// AcceptStatefulDowntime (APL-1388): Downtime goes down with the server
+	// instead of blocking. A run must pass the same value.
+	AcceptStatefulDowntime bool                `json:"accept_stateful_downtime"`
+	ServerID               int                 `json:"server_id"`
+	ServerName             string              `json:"server_name"`
+	Updates                []PlanUpdate        `json:"updates"`
+	RebootRequired         bool                `json:"reboot_required"`
+	Licence                *socket.HostLicence `json:"licence,omitempty"`
+	ManagedVMs             []PlanVM            `json:"managed_vms"`
+	Workers                []PlanWorker        `json:"workers"`
 	// GoingDownVMs names the adopted VMs with no worker (APL-1369): they
 	// run something Lattice doesn't manage, which goes down with the server
 	// (their workers, when bound, are in Workers instead).
@@ -132,6 +142,14 @@ type ServerOpPlan struct {
 	Warnings          []string     `json:"warnings"`
 	Ready             bool         `json:"ready"`
 	EstimatedDowntime PlanEstimate `json:"estimated_downtime"`
+	// MoveTargets is where a move_stateless plan sends its stacks, with the
+	// memory it assigns each target (APL-1389).
+	MoveTargets []PlanMoveTarget `json:"move_targets"`
+	// Downtime is what stays on the server and goes down with it: stacks
+	// that won't move and managed databases (APL-1388). Each also blocks
+	// unless the plan accepts stateful downtime.
+	Downtime            []PlanDowntime `json:"downtime"`
+	RequiresDowntimeAck bool           `json:"requires_downtime_ack"`
 }
 
 // PlanInputWorker is a worker the planner knows about.
@@ -168,6 +186,13 @@ type ServerOpPlanInput struct {
 	// RecordEphemeral are ephemeral volumes found in a stack's records
 	// (container mounts, stack volume rows) beyond its compose (per stack id).
 	RecordEphemeral map[int][]string
+	// StackMemoryMB is a stack's recent container memory use (per stack id;
+	// absent: no samples).
+	StackMemoryMB map[int]float64
+	// AcceptStatefulDowntime, Reserved and Pinned: see PlanOptions.
+	AcceptStatefulDowntime bool
+	Reserved               map[int]float64
+	Pinned                 map[int]int
 }
 
 // Estimates (seconds). Rough by design: the plan shows them as estimates.
@@ -207,39 +232,93 @@ func placementOK(constraints *string, labels map[string]string) bool {
 	return true
 }
 
-// ChooseMoveTarget picks where a stack moves: among its targets outside the
-// rolling run, the one with the most free memory; a worker that reported
-// none ranks last, and a tie goes to the lowest worker id. Nil when there is
-// none.
-func ChooseMoveTarget(targets []PlanTarget) *PlanTarget {
-	var best *PlanTarget
-	free := func(t *PlanTarget) float64 {
-		if t.FreeMemoryMB == nil {
-			return -1
-		}
-		return *t.FreeMemoryMB
+// planStack is one stack on an affected worker: its volumes, targets,
+// movability and memory estimate. assignMoves picks its move target.
+func planStack(in ServerOpPlanInput, st structs.Stack, workerID int, affected map[int]bool) PlanStack {
+	ps := PlanStack{StackID: st.ID, Name: st.Name, WorkerID: workerID, Targets: []PlanTarget{}}
+	vols := ClassifyStackVolumes(st.ComposeYAML)
+	for _, name := range in.RecordEphemeral[st.ID] {
+		vols.addEphemeral(name)
 	}
-	for i := range targets {
-		t := &targets[i]
-		if t.InRollingSet {
+	ps.EphemeralVolumes = append([]string{}, vols.Ephemeral...)
+	ps.Reasons = append(vols.Blockers, in.MoveBlockers[st.ID]...)
+	var stats *float64
+	if mb, ok := in.StackMemoryMB[st.ID]; ok {
+		stats = &mb
+	}
+	ps.MemoryEstimateMB, ps.MemoryEstimateSource = EstimateStackMemoryMB(st.ComposeYAML, stats)
+	outside := 0
+	for _, cand := range in.Workers {
+		if affected[cand.ID] || !cand.Active || !cand.Connected || !placementOK(st.PlacementConstraints, cand.Labels) {
 			continue
 		}
-		if best == nil || free(t) > free(best) || (free(t) == free(best) && t.WorkerID < best.WorkerID) {
-			best = t
+		if cand.ServerID != nil && *cand.ServerID == in.Server.ID {
+			continue
+		}
+		t := PlanTarget{WorkerID: cand.ID, WorkerName: cand.Name, ServerID: cand.ServerID, FreeMemoryMB: cand.FreeMemoryMB}
+		if cand.ServerID != nil && in.RollingSet[*cand.ServerID] {
+			t.InRollingSet = true
+		} else {
+			outside++
+		}
+		ps.Targets = append(ps.Targets, t)
+	}
+	if len(ps.Targets) == 0 {
+		ps.Reasons = append(ps.Reasons, "no connected worker on another server satisfies its placement")
+	} else if outside == 0 {
+		ps.OnlyTargetsInRollingSet = true
+		ps.Reasons = append(ps.Reasons, "its only targets are on servers in this rolling run")
+	}
+	ps.Movable = len(ps.Reasons) == 0
+	return ps
+}
+
+// planStayers turns what stays on the affected workers (stacks that won't
+// move, managed databases) into Downtime entries, and blockers unless the
+// plan accepts stateful downtime (APL-1388).
+func planStayers(p *ServerOpPlan, in ServerOpPlanInput) {
+	stay := func(d PlanDowntime, blocker string) {
+		p.Downtime = append(p.Downtime, d)
+		if !in.AcceptStatefulDowntime {
+			p.Blockers = append(p.Blockers, blocker)
 		}
 	}
-	if best == nil {
-		return nil
+	for wi := range p.Workers {
+		pw := &p.Workers[wi]
+		for si := range pw.Stacks {
+			ps := &pw.Stacks[si]
+			if ps.WillMove {
+				// The run moves it before maintenance: not a blocker.
+				if len(ps.EphemeralVolumes) > 0 {
+					ps.MoveNote = EphemeralMoveNote
+				}
+				continue
+			}
+			id := ps.StackID
+			d := PlanDowntime{Kind: DOWNTIME_STACK, Name: ps.Name, StackID: &id, WorkerID: pw.WorkerID, Worker: pw.Name, Why: strings.Join(ps.Reasons, "; ")}
+			if in.MoveStateless {
+				stay(d, "stack "+ps.Name+" is on worker "+pw.Name+" and can't be moved automatically ("+d.Why+"): move it by hand first")
+				continue
+			}
+			if d.Why == "" {
+				d.Why = "the plan does not move stacks (move_stateless is off)"
+			}
+			stay(d, "stack "+ps.Name+" is on worker "+pw.Name+": move it to a worker on another server first")
+		}
+		for _, db := range pw.Databases {
+			stay(PlanDowntime{Kind: DOWNTIME_DATABASE, Name: db, WorkerID: pw.WorkerID, Worker: pw.Name, Why: "managed database: it goes down with the server"},
+				"managed database "+db+" is on worker "+pw.Name+": it goes down with the server; move or stop it first")
+		}
 	}
-	c := *best
-	return &c
+	p.RequiresDowntimeAck = len(p.Downtime) > 0
 }
 
 // BuildServerOpPlan plans a patch or rearm of one server.
 func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
-	p := ServerOpPlan{Kind: in.Kind, MoveStateless: in.MoveStateless, ServerID: in.Server.ID, ServerName: in.Server.Name, Licence: in.Licence,
-		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, GoingDownVMs: []string{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{},
-		MaintHelper: in.Server.MaintHelper, Warnings: []string{}}
+	p := ServerOpPlan{Kind: in.Kind, MoveStateless: in.MoveStateless, AcceptStatefulDowntime: in.AcceptStatefulDowntime, ServerID: in.Server.ID,
+		ServerName: in.Server.Name, Licence: in.Licence, Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{},
+		GoingDownVMs: []string{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{}, MaintHelper: in.Server.MaintHelper,
+		Warnings: []string{}, MoveTargets: []PlanMoveTarget{}, Downtime: []PlanDowntime{}}
 	block := func(msg string) { p.Blockers = append(p.Blockers, msg) }
 
 	if !in.Connected {
@@ -361,58 +440,14 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 			pw.VMID = &vm
 		}
 		for _, st := range in.Stacks[id] {
-			ps := PlanStack{StackID: st.ID, Name: st.Name, WorkerID: id, Targets: []PlanTarget{}}
-			vols := ClassifyStackVolumes(st.ComposeYAML)
-			for _, name := range in.RecordEphemeral[st.ID] {
-				vols.addEphemeral(name)
-			}
-			ps.EphemeralVolumes = append([]string{}, vols.Ephemeral...)
-			ps.Reasons = append(vols.Blockers, in.MoveBlockers[st.ID]...)
-			outside := 0
-			for _, cand := range in.Workers {
-				if affected[cand.ID] || !cand.Active || !cand.Connected || !placementOK(st.PlacementConstraints, cand.Labels) {
-					continue
-				}
-				if cand.ServerID != nil && *cand.ServerID == in.Server.ID {
-					continue
-				}
-				t := PlanTarget{WorkerID: cand.ID, WorkerName: cand.Name, ServerID: cand.ServerID, FreeMemoryMB: cand.FreeMemoryMB}
-				if cand.ServerID != nil && in.RollingSet[*cand.ServerID] {
-					t.InRollingSet = true
-				} else {
-					outside++
-				}
-				ps.Targets = append(ps.Targets, t)
-			}
-			if len(ps.Targets) == 0 {
-				ps.Reasons = append(ps.Reasons, "no connected worker on another server satisfies its placement")
-			} else if outside == 0 {
-				ps.OnlyTargetsInRollingSet = true
-				ps.Reasons = append(ps.Reasons, "its only targets are on servers in this rolling run")
-			}
-			ps.Movable = len(ps.Reasons) == 0
-			if ps.Movable && in.MoveStateless {
-				ps.MoveTarget = ChooseMoveTarget(ps.Targets)
-				ps.WillMove = ps.MoveTarget != nil
-			}
-			if ps.WillMove && len(ps.EphemeralVolumes) > 0 {
-				ps.MoveNote = EphemeralMoveNote
-			}
-			pw.Stacks = append(pw.Stacks, ps)
-			switch {
-			case ps.WillMove:
-				// The run moves it before maintenance: not a blocker.
-			case in.MoveStateless:
-				block("stack " + st.Name + " is on worker " + w.Name + " and can't be moved automatically (" + strings.Join(ps.Reasons, "; ") + "): move it by hand first")
-			default:
-				block("stack " + st.Name + " is on worker " + w.Name + ": move it to a worker on another server first")
-			}
-		}
-		for _, d := range pw.Databases {
-			block("managed database " + d + " is on worker " + w.Name + ": it goes down with the server; move or stop it first")
+			pw.Stacks = append(pw.Stacks, planStack(in, st, id, affected))
 		}
 		p.Workers = append(p.Workers, pw)
 	}
+	if in.MoveStateless {
+		assignMoves(&p, in)
+	}
+	planStayers(&p, in)
 
 	running := 0
 	for _, v := range p.ManagedVMs {

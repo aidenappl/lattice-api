@@ -30,23 +30,27 @@ type ServerOperation struct {
 	AckUnmanagedVMs bool            `json:"ack_unmanaged_vms"`
 	// MoveStateless: the run moves stateless stacks off the server's
 	// workers before maintenance (migration 036).
-	MoveStateless   bool       `json:"move_stateless"`
-	CreatedByUserID *int       `json:"created_by_user_id"`
-	ExpiresAt       time.Time  `json:"expires_at"`
-	StartedAt       *time.Time `json:"started_at"`
-	FinishedAt      *time.Time `json:"finished_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	CreatedAt       time.Time  `json:"created_at"`
+	MoveStateless bool `json:"move_stateless"`
+	// AcceptStatefulDowntime: the plan was made with
+	// accept_stateful_downtime (migration 041, APL-1388). Set when planned;
+	// a run must pass the same value.
+	AcceptStatefulDowntime bool       `json:"accept_stateful_downtime"`
+	CreatedByUserID        *int       `json:"created_by_user_id"`
+	ExpiresAt              time.Time  `json:"expires_at"`
+	StartedAt              *time.Time `json:"started_at"`
+	FinishedAt             *time.Time `json:"finished_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
+	CreatedAt              time.Time  `json:"created_at"`
 }
 
 const opColumns = `id, plan_id, kind, server_id, rolling_id, rolling_index, status, step, steps, plan, report, error, job_id,
-	ack_unmanaged_vms, move_stateless, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
+	ack_unmanaged_vms, move_stateless, accept_stateful_downtime, created_by_user_id, expires_at, started_at, finished_at, updated_at, created_at`
 
 func scanOp(row scanner) (*ServerOperation, error) {
 	var o ServerOperation
 	var steps, plan, report []byte
 	err := row.Scan(&o.ID, &o.PlanID, &o.Kind, &o.ServerID, &o.RollingID, &o.RollingIndex, &o.Status, &o.Step, &steps,
-		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.MoveStateless, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
+		&plan, &report, &o.Error, &o.JobID, &o.AckUnmanagedVMs, &o.MoveStateless, &o.AcceptStatefulDowntime, &o.CreatedByUserID, &o.ExpiresAt, &o.StartedAt,
 		&o.FinishedAt, &o.UpdatedAt, &o.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -121,8 +125,8 @@ func ListServerOperationsFiltered(engine db.Queryable, serverID int, statuses, k
 // InsertServerOperation stores a plan (status planned).
 func InsertServerOperation(engine db.Queryable, o ServerOperation) (int, error) {
 	res, err := engine.Exec(`INSERT INTO server_operations (plan_id, kind, server_id, rolling_id, rolling_index, status, plan,
-		created_by_user_id, expires_at) VALUES (?,?,?,?,?,'planned',?,?,?)`,
-		o.PlanID, o.Kind, o.ServerID, o.RollingID, o.RollingIndex, string(o.Plan), o.CreatedByUserID, o.ExpiresAt)
+		accept_stateful_downtime, created_by_user_id, expires_at) VALUES (?,?,?,?,?,'planned',?,?,?,?)`,
+		o.PlanID, o.Kind, o.ServerID, o.RollingID, o.RollingIndex, string(o.Plan), o.AcceptStatefulDowntime, o.CreatedByUserID, o.ExpiresAt)
 	if err != nil {
 		return 0, err
 	}
