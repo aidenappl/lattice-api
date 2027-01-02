@@ -203,7 +203,9 @@ func initApp() *appContext {
 		logger.Info("vm", "UniFi enabled", logger.F{"url": env.UnifiURL, "site": unifiClient.Site, "tls": unifiClient.TLSMode})
 	}
 	vmService := &routers.VMService{HostHub: hostHub, AdminHub: adminHub, Unifi: unifiClient,
-		OrchestratorURL: env.VMOrchestratorURL, SSHKeys: splitKeys(env.VMSSHAuthorizedKeys)}
+		OrchestratorURL: env.VMOrchestratorURL, SSHKeys: splitKeys(env.VMSSHAuthorizedKeys),
+		// APL-1369: adopt reads a VM's disks and NIC MACs from host_metrics.
+		Live: serverHandler.Live}
 	// APL-929: API-token scopes, quotas, host share, kill switch (default
 	// off), rate limit and circuit breaker for agent-created VMs.
 	agentControls := &routers.AgentControls{}

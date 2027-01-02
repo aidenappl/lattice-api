@@ -471,6 +471,30 @@ func GetServerUpdateStatus(engine db.Queryable, serverID int) (*structs.ServerUp
 
 // ---- Observed VMs ----
 
+// jsonList stores a string list as JSON, nil (NULL) when there is none.
+func jsonList(l []string) any {
+	if l == nil {
+		return nil
+	}
+	b, err := json.Marshal(l)
+	if err != nil {
+		return nil
+	}
+	return string(b)
+}
+
+// stringList reads a JSON string list (nil for NULL or anything else).
+func stringList(b []byte) []string {
+	if len(b) == 0 {
+		return nil
+	}
+	var l []string
+	if json.Unmarshal(b, &l) != nil {
+		return nil
+	}
+	return l
+}
+
 // ReplaceServerVMs replaces a server's observed VM list with vms.
 func ReplaceServerVMs(engine db.Queryable, serverID int, vms []structs.ServerVM, at time.Time) error {
 	if _, err := serverExec(engine, sq.Delete("server_vms_observed").Where(sq.Eq{"server_id": serverID})); err != nil {
@@ -480,9 +504,10 @@ func ReplaceServerVMs(engine db.Queryable, serverID int, vms []structs.ServerVM,
 		return nil
 	}
 	q := sq.Insert("server_vms_observed").Columns("server_id", "hv_id", "name", "state", "vcpus", "startup_mb",
-		"assigned_mb", "lattice_vm_id", "managed", "observed_at")
+		"assigned_mb", "lattice_vm_id", "managed", "ips", "macs", "observed_at")
 	for _, v := range vms {
-		q = q.Values(serverID, v.HVID, v.Name, v.State, v.VCPUs, v.StartupMB, v.AssignedMB, v.LatticeVMID, v.Managed, at.UTC())
+		q = q.Values(serverID, v.HVID, v.Name, v.State, v.VCPUs, v.StartupMB, v.AssignedMB, v.LatticeVMID, v.Managed,
+			jsonList(v.IPs), jsonList(v.MACs), at.UTC())
 	}
 	_, err := serverExec(engine, q)
 	return err
@@ -490,7 +515,7 @@ func ReplaceServerVMs(engine db.Queryable, serverID int, vms []structs.ServerVM,
 
 func ListServerVMs(engine db.Queryable, serverID int) ([]structs.ServerVM, error) {
 	qStr, args, err := sq.Select("hv_id", "name", "state", "vcpus", "startup_mb", "assigned_mb", "lattice_vm_id",
-		"managed", "observed_at").From("server_vms_observed").Where(sq.Eq{"server_id": serverID}).OrderBy("name").ToSql()
+		"managed", "ips", "macs", "observed_at").From("server_vms_observed").Where(sq.Eq{"server_id": serverID}).OrderBy("name").ToSql()
 	if err != nil {
 		return nil, err
 	}
@@ -502,10 +527,12 @@ func ListServerVMs(engine db.Queryable, serverID int) ([]structs.ServerVM, error
 	out := []structs.ServerVM{}
 	for rows.Next() {
 		var v structs.ServerVM
+		var ips, macs []byte
 		if err := rows.Scan(&v.HVID, &v.Name, &v.State, &v.VCPUs, &v.StartupMB, &v.AssignedMB, &v.LatticeVMID,
-			&v.Managed, &v.ObservedAt); err != nil {
+			&v.Managed, &ips, &macs, &v.ObservedAt); err != nil {
 			return nil, err
 		}
+		v.IPs, v.MACs = stringList(ips), stringList(macs)
 		out = append(out, v)
 	}
 	return out, rows.Err()

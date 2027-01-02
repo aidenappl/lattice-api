@@ -23,6 +23,7 @@ var workerColumns = []string{
 	"workers.labels",
 	"workers.pending_action",
 	"workers.active",
+	"workers.server_id",
 	"workers.updated_at",
 	"workers.inserted_at",
 }
@@ -43,6 +44,7 @@ func scanWorker(row scanner) (*structs.Worker, error) {
 		&w.Labels,
 		&w.PendingAction,
 		&w.Active,
+		&w.ServerID,
 		&w.UpdatedAt,
 		&w.InsertedAt,
 	)

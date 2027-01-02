@@ -37,6 +37,8 @@ const (
 	MsgVMDelete       = "vm_delete"
 	MsgVMConsole      = "vm_console"
 	MsgVMSeedDetach   = "vm_seed_detach"
+	MsgVMAdopt        = "vm_adopt"   // APL-1369, lattice-host v0.0.17+
+	MsgVMRelease      = "vm_release" // APL-1369, lattice-host v0.0.17+
 	MsgUpdatesInstall = "updates_install"
 	MsgLicenceRearm   = "licence_rearm"
 	MsgHostReboot     = "host_reboot"
@@ -282,6 +284,11 @@ type HostCapacityVM struct {
 	StartupMB   int64  `json:"startup_mb"`
 	AssignedMB  int64  `json:"assigned_mb"`
 	LatticeVMID *int   `json:"lattice_vm_id"`
+	// IPs are the guest's addresses (Hyper-V KVP) and MACs its NICs'
+	// addresses, when the agent reports them (APL-1369; absent from older
+	// agents). Adopt matches a worker by IP and takes the MAC from them.
+	IPs  []string `json:"ips,omitempty"`
+	MACs []string `json:"macs,omitempty"`
 }
 
 type HostImage struct {
@@ -360,6 +367,18 @@ type VMResize struct {
 	RAMMB       *int64 `json:"ram_mb,omitempty"`
 	DiskGB      *int64 `json:"disk_gb,omitempty"`
 	TimeoutS    int    `json:"timeout_s,omitempty"`
+}
+
+// VMAdopt is vm_adopt and vm_release (APL-1369): they change only the Notes
+// of the VM with Hyper-V id HVID. vm_adopt adds lattice-vm:<lattice_vm_id>
+// (detail {hv_id, vm_name, state, already_adopted}; another id's marker
+// fails vm_already_adopted with detail.other_lattice_vm_id); vm_release
+// removes exactly that marker (detail {hv_id, vm_name, state, released}).
+// Both fail vm_not_found when no VM has that id.
+type VMAdopt struct {
+	JobID       string `json:"job_id"`
+	HVID        string `json:"hv_id"`
+	LatticeVMID int64  `json:"lattice_vm_id"`
 }
 
 // VMConsole is vm_console; the answer is a succeeded host_job_status with
@@ -533,6 +552,8 @@ const (
 	VMErrNoImage    = "image_not_found"
 	VMErrStepFailed = "step_failed"
 	VMErrBusy       = "vm_busy"
+	// VMErrAlreadyAdopted: vm_adopt found another Lattice id's marker.
+	VMErrAlreadyAdopted = "vm_already_adopted"
 )
 
 // DecodeHostPayload decodes msg's payload into v (a pointer to one of the
