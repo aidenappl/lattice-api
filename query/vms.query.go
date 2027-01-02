@@ -62,7 +62,85 @@ func GetVMRotatingToToken(engine db.Queryable, workerID, tokenID int) (*structs.
 }
 
 func GetJoiningVMByWorker(engine db.Queryable, workerID int) (*structs.VM, error) {
-	return getVM(engine, "worker_id = ? AND online_at IS NULL AND status IN ('pending','provisioning') ORDER BY id DESC LIMIT 1", workerID)
+	// Adopted VMs never join: their runner was running before Lattice knew
+	// the VM, and its token is not a seed token.
+	return getVM(engine, "worker_id = ? AND online_at IS NULL AND status IN ('pending','provisioning') AND origin = 'created' ORDER BY id DESC LIMIT 1", workerID)
+}
+
+// GetLiveVMByHVID is the live (not destroyed) VM on a server with this
+// Hyper-V id.
+func GetLiveVMByHVID(engine db.Queryable, serverID int, hvID string) (*structs.VM, error) {
+	return getVM(engine, "server_id = ? AND hv_id = ? AND status <> 'destroyed' ORDER BY id DESC LIMIT 1", serverID, hvID)
+}
+
+// GetReleasedAdoptedVM is the newest destroyed adopted VM row for a
+// server's Hyper-V id (released, or an adopt that failed): adopting the VM
+// again revives it, so its MAC and lattice id stay one row's.
+func GetReleasedAdoptedVM(engine db.Queryable, serverID int, hvID string) (*structs.VM, error) {
+	return getVM(engine, "server_id = ? AND hv_id = ? AND status = 'destroyed' AND origin = 'adopted' ORDER BY id DESC LIMIT 1", serverID, hvID)
+}
+
+// GetLiveVMByWorker is the live VM a worker runs on.
+func GetLiveVMByWorker(engine db.Queryable, workerID int) (*structs.VM, error) {
+	return getVM(engine, "worker_id = ? AND status <> 'destroyed' ORDER BY id DESC LIMIT 1", workerID)
+}
+
+// AdoptVMRequest is an adopted VM row: status pending (step adopting) until
+// the host's vm_adopt answers.
+type AdoptVMRequest struct {
+	ServerID        int
+	HVID, Name, MAC string
+	IP              *string
+	WorkerID        *int
+	VCPU            int
+	RAMMB, DiskGB   int64
+	JobID           string
+	CreatedByUserID *int
+	Reason          string
+	At              time.Time
+}
+
+// InsertAdoptedVM adds an adopted VM (its own plan_id, image "adopted").
+func InsertAdoptedVM(engine db.Queryable, r AdoptVMRequest, planID string) (int, error) {
+	res, err := engine.Exec(`INSERT INTO vms (server_id, worker_id, name, image, vcpu, ram_mb, disk_gb, mac, ip, hv_id,
+		status, step, job_id, created_by_user_id, reason, plan_id, provisioning_at, origin)
+		VALUES (?,?,?,'adopted',?,?,?,?,?,?,'pending','adopting',?,?,?,?,?,'adopted')`,
+		r.ServerID, r.WorkerID, r.Name, r.VCPU, r.RAMMB, r.DiskGB, r.MAC, r.IP, r.HVID, r.JobID, r.CreatedByUserID,
+		truncate(r.Reason, 512), planID, r.At)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	return int(id), err
+}
+
+// ReviveAdoptedVM turns a destroyed adopted row back into an adopt in
+// progress (same id, so the same lattice-vm:<id> marker).
+func ReviveAdoptedVM(engine db.Queryable, id int, r AdoptVMRequest) error {
+	_, err := engine.Exec(`UPDATE vms SET worker_id = ?, name = ?, vcpu = ?, ram_mb = ?, disk_gb = ?, mac = ?, ip = ?,
+		status = 'pending', step = 'adopting', job_id = ?, error = NULL, drift = NULL, pending_spec = NULL,
+		created_by_user_id = ?, reason = ?, provisioning_at = ?, online_at = NULL, destroyed_at = NULL,
+		destroy_reason = NULL WHERE id = ? AND origin = 'adopted' AND status = 'destroyed'`,
+		r.WorkerID, r.Name, r.VCPU, r.RAMMB, r.DiskGB, r.MAC, r.IP, r.JobID, r.CreatedByUserID, truncate(r.Reason, 512), r.At, id)
+	return err
+}
+
+// StuckAdoptions are adopts still waiting for the host since before cutoff.
+func StuckAdoptions(engine db.Queryable, cutoff time.Time) ([]structs.VM, error) {
+	rows, err := engine.Query("SELECT "+vmColumns+" FROM vms WHERE origin = 'adopted' AND status = 'pending' AND provisioning_at < ?", cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []structs.VM{}
+	for rows.Next() {
+		v, err := scanVM(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
 }
 
 // ListVMsFilter narrows ListVMs. Destroyed VMs are left out unless asked.
@@ -304,6 +382,14 @@ func MACTaken(engine db.Queryable, mac string) (bool, error) {
 	return n > 0, err
 }
 
+// MACTakenByOther reports whether any VM row but exceptID (0: none) holds
+// the MAC (uq_vms_mac covers destroyed rows too).
+func MACTakenByOther(engine db.Queryable, mac string, exceptID int) (bool, error) {
+	var n int
+	err := engine.QueryRow("SELECT COUNT(*) FROM vms WHERE mac = ? AND id <> ?", mac, exceptID).Scan(&n)
+	return n > 0, err
+}
+
 // ---- plans ----
 
 func InsertVMPlan(engine db.Queryable, p structs.VMPlan) error {
@@ -343,6 +429,12 @@ func PurgeVMPlans(engine db.Queryable, cutoff time.Time) (int64, error) {
 // SetWorkerServer binds a worker to the server its VM runs on.
 func SetWorkerServer(engine db.Queryable, workerID, serverID int) error {
 	_, err := engine.Exec("UPDATE workers SET server_id = ? WHERE id = ?", serverID, workerID)
+	return err
+}
+
+// ClearWorkerServer unbinds a worker from its server (a released VM).
+func ClearWorkerServer(engine db.Queryable, workerID int) error {
+	_, err := engine.Exec("UPDATE workers SET server_id = NULL WHERE id = ?", workerID)
 	return err
 }
 

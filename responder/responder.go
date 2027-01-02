@@ -78,6 +78,17 @@ func NewCreated(w http.ResponseWriter, data interface{}, message ...string) {
 	writeJSON(w, http.StatusCreated, response)
 }
 
+// NewAccepted answers 202: the request was sent on and its outcome is not
+// known yet (the data says where to look).
+func NewAccepted(w http.ResponseWriter, data interface{}, message ...string) {
+	response := ResponseStructure{Success: true, Data: data, Message: "request accepted"}
+	if len(message) > 0 {
+		response.Message = message[0]
+	}
+	response.Message = strings.ToLower(response.Message)
+	writeJSON(w, http.StatusAccepted, response)
+}
+
 // writeJSON encodes v before anything is written, so an encoding failure can
 // still become a clean 500. A failed write after that is the client going away
 // mid-response: the status and part of the body are already sent, so answering

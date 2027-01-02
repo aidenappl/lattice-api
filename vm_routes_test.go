@@ -14,7 +14,7 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, patch := 0, 0
+	n, patch, adopt := 0, 0, 0
 	for _, line := range strings.Split(string(src), "\n") {
 		if strings.Contains(line, `HandleFunc("/vms`) {
 			n++
@@ -34,6 +34,15 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 			"HandlePlanRearm", "HandleRunRearm", "HandleAgentUpdate", "HandleImageBuild"} {
 			if strings.Contains(line, "."+h+")") {
 				patch++
+				if !strings.Contains(line, "middleware.RequireSessionAdmin(") {
+					t.Errorf("%s is not session-admin only: %s", h, strings.TrimSpace(line))
+				}
+			}
+		}
+		// APL-1369: adopting or releasing a VM Lattice didn't build is session admin only.
+		for _, h := range []string{"HandleAdoptVM", "HandleReleaseVM"} {
+			if strings.Contains(line, "."+h+")") {
+				adopt++
 				if !strings.Contains(line, "middleware.RequireSessionAdmin(") {
 					t.Errorf("%s is not session-admin only: %s", h, strings.TrimSpace(line))
 				}
@@ -60,6 +69,9 @@ func TestVMRoutesAreScopeGated(t *testing.T) {
 				t.Errorf("%s without db:credentials: %s", h, strings.TrimSpace(line))
 			}
 		}
+	}
+	if adopt != 2 {
+		t.Errorf("found %d adopt/release routes, want 2", adopt)
 	}
 	if patch != 8 {
 		t.Errorf("found %d patch/rearm/agent-update/image-build routes, want 8", patch)

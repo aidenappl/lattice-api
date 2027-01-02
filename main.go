@@ -210,6 +210,11 @@ func main() {
 	admin.HandleFunc("/vms/{id:[0-9]+}/stop", middleware.RequireVMScope(middleware.VMOpManage, middleware.RequireAdmin(app.serverHandler.VMs.HandleStopVM))).Methods(http.MethodPost)
 	admin.HandleFunc("/vms/{id:[0-9]+}/resize", middleware.RequireVMScope(middleware.VMOpManage, middleware.RequireAdmin(app.serverHandler.VMs.HandleResizeVM))).Methods(http.MethodPost)
 	admin.HandleFunc("/vms/{id:[0-9]+}/retry", middleware.RequireVMScope(middleware.VMOpManage, middleware.RequireAdmin(app.serverHandler.VMs.HandleRetryVM))).Methods(http.MethodPost)
+	// APL-1369: adopt an existing Hyper-V VM / release an adopted one.
+	// Session admin only: no API token (so no agent) takes over or lets go
+	// of a VM Lattice didn't build.
+	admin.HandleFunc("/servers/{id:[0-9]+}/vms/{hv_id}/adopt", middleware.RequireSessionAdmin(app.serverHandler.VMs.HandleAdoptVM)).Methods(http.MethodPost)
+	admin.HandleFunc("/vms/{id:[0-9]+}/release", middleware.RequireVMScope(middleware.VMOpDestroy, middleware.RequireSessionAdmin(app.serverHandler.VMs.HandleReleaseVM))).Methods(http.MethodPost)
 	admin.HandleFunc("/servers/{id:[0-9]+}/refresh", middleware.RequireEditor(app.serverHandler.HandleRefreshServer)).Methods(http.MethodPost)
 	admin.HandleFunc("/worker-tokens/{id}", middleware.RequireEditor(routers.HandleDeleteWorkerToken)).Methods(http.MethodDelete)
 
