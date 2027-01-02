@@ -93,7 +93,7 @@ func TestPlanRefusesWhileStacksOrDatabasesRemain(t *testing.T) {
 	if !st["web"].Movable || len(st["web"].Targets) != 2 {
 		t.Errorf("web should be movable to w2 and w3 (not the offline worker or this server's): %+v", st["web"])
 	}
-	if st["db"].Movable || !slices.Contains(st["db"].Reasons, "named volumes") {
+	if st["db"].Movable || !slices.Contains(st["db"].Reasons, "named volumes: data") {
 		t.Errorf("db has volumes: %+v", st["db"])
 	}
 	if !st["pinned"].Movable || len(st["pinned"].Targets) != 1 || st["pinned"].Targets[0].WorkerID != 200 {

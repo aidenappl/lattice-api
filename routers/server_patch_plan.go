@@ -7,7 +7,6 @@ import (
 
 	"github.com/aidenappl/lattice-api/socket"
 	"github.com/aidenappl/lattice-api/structs"
-	"gopkg.in/yaml.v3"
 )
 
 // Server patch / licence rearm planning (APL-931). Pure: BuildServerOpPlan
@@ -60,6 +59,12 @@ type PlanStack struct {
 	// so the run moves it to MoveTarget before maintenance.
 	WillMove   bool        `json:"will_move"`
 	MoveTarget *PlanTarget `json:"move_target,omitempty"`
+	// EphemeralVolumes are its named volumes recreated empty when it moves
+	// (APL-1376: monitor spools, caches; see ClassifyStackVolumes).
+	EphemeralVolumes []string `json:"ephemeral_volumes"`
+	// MoveNote is EphemeralMoveNote when it will move with ephemeral
+	// volumes.
+	MoveNote string `json:"move_note,omitempty"`
 }
 
 // PlanWorker is a worker that goes down with the server.
@@ -160,6 +165,9 @@ type ServerOpPlanInput struct {
 	// MoveBlockers are reasons outside the compose a stack can't move:
 	// container or stack volume records, an operator stop (per stack id).
 	MoveBlockers map[int][]string
+	// RecordEphemeral are ephemeral volumes found in a stack's records
+	// (container mounts, stack volume rows) beyond its compose (per stack id).
+	RecordEphemeral map[int][]string
 }
 
 // Estimates (seconds). Rough by design: the plan shows them as estimates.
@@ -178,35 +186,9 @@ func stateRunning(state string) bool {
 }
 
 // StackMoveBlockers lists why a stack cannot simply be redeployed elsewhere
-// (its data would stay behind).
+// (its data would stay behind). Ephemeral volumes don't block (APL-1376).
 func StackMoveBlockers(compose *string) []string {
-	if compose == nil || strings.TrimSpace(*compose) == "" {
-		return nil
-	}
-	var doc struct {
-		Services map[string]struct {
-			Volumes []any `yaml:"volumes"`
-		} `yaml:"services"`
-		Volumes map[string]any `yaml:"volumes"`
-	}
-	if err := yaml.Unmarshal([]byte(*compose), &doc); err != nil {
-		return []string{"compose does not parse"}
-	}
-	var out []string
-	if len(doc.Volumes) > 0 {
-		out = append(out, "named volumes")
-	}
-	names := make([]string, 0, len(doc.Services))
-	for n := range doc.Services {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		if len(doc.Services[n].Volumes) > 0 {
-			out = append(out, "service "+n+" mounts volumes")
-		}
-	}
-	return out
+	return ClassifyStackVolumes(compose).Blockers
 }
 
 func placementOK(constraints *string, labels map[string]string) bool {
@@ -380,7 +362,12 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 		}
 		for _, st := range in.Stacks[id] {
 			ps := PlanStack{StackID: st.ID, Name: st.Name, WorkerID: id, Targets: []PlanTarget{}}
-			ps.Reasons = append(StackMoveBlockers(st.ComposeYAML), in.MoveBlockers[st.ID]...)
+			vols := ClassifyStackVolumes(st.ComposeYAML)
+			for _, name := range in.RecordEphemeral[st.ID] {
+				vols.addEphemeral(name)
+			}
+			ps.EphemeralVolumes = append([]string{}, vols.Ephemeral...)
+			ps.Reasons = append(vols.Blockers, in.MoveBlockers[st.ID]...)
 			outside := 0
 			for _, cand := range in.Workers {
 				if affected[cand.ID] || !cand.Active || !cand.Connected || !placementOK(st.PlacementConstraints, cand.Labels) {
@@ -407,6 +394,9 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 			if ps.Movable && in.MoveStateless {
 				ps.MoveTarget = ChooseMoveTarget(ps.Targets)
 				ps.WillMove = ps.MoveTarget != nil
+			}
+			if ps.WillMove && len(ps.EphemeralVolumes) > 0 {
+				ps.MoveNote = EphemeralMoveNote
 			}
 			pw.Stacks = append(pw.Stacks, ps)
 			switch {
