@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 
+	"github.com/aidenappl/lattice-api/logger"
 	"github.com/aidenappl/lattice-api/middleware"
+	"github.com/aidenappl/lattice-api/query"
+	"github.com/aidenappl/lattice-api/responder"
 	"github.com/aidenappl/lattice-api/structs"
 )
 
@@ -122,10 +126,95 @@ func mergeMaskedEnvVars(stored *string, incoming string) (string, error) {
 	return string(b), nil
 }
 
-// canReadSecrets mirrors global env vars: only admins see secret values.
-func canReadSecrets(r *http.Request) bool {
+// The env var handlers' queries and audit write. Swappable in tests.
+var (
+	envGetStack     = query.GetStackByID
+	envUpdateStack  = query.UpdateStack
+	envGetGlobal    = query.GetGlobalEnvVar
+	envCreateGlobal = query.CreateGlobalEnvVar
+	envUpdateGlobal = query.UpdateGlobalEnvVar
+	envAudit        = logAudit
+)
+
+// secretsAccess is whether a request may see secret env values: stack env
+// vars named in secret_env_keys and global env vars with is_secret.
+type secretsAccess int
+
+const (
+	secretsVisible secretsAccess = iota
+	// secretsRoleMasked: the user isn't an admin.
+	secretsRoleMasked
+	// secretsScopeMasked: an admin's API token with explicit scopes but
+	// without secrets:read (APL-1232).
+	secretsScopeMasked
+)
+
+// secretsAccessFor is the one rule for secret env values, global and stack
+// alike: an admin sees them, except through an API token with explicit
+// scopes that lacks secrets:read. A nil-scope (legacy, unrestricted) token
+// and a person signed in by session go by role alone, as before.
+func secretsAccessFor(r *http.Request) secretsAccess {
 	user, ok := middleware.GetUserFromContext(r.Context())
-	return ok && user != nil && user.Role == "admin"
+	if !ok || user == nil || user.Role != "admin" {
+		return secretsRoleMasked
+	}
+	if scopes, isToken := middleware.GetAPITokenScopesFromContext(r.Context()); isToken &&
+		!middleware.TokenScopeAllows(scopes, middleware.ScopeSecretsRead) {
+		return secretsScopeMasked
+	}
+	return secretsVisible
+}
+
+// canReadSecrets reports whether r may see secret env values (secretsAccessFor).
+func canReadSecrets(r *http.Request) bool {
+	return secretsAccessFor(r) == secretsVisible
+}
+
+// refuseDeclassify answers a caller who may not read secrets and tried to
+// make one readable (what names the field, for the event). An admin's token
+// without secrets:read gets 403, error_code 4101, data {code: scope_missing,
+// needed: secrets:read} and a warn event secrets.denied, like
+// RequireTokenScope; a non-admin gets the role refusal.
+func refuseDeclassify(w http.ResponseWriter, r *http.Request, what string) {
+	if secretsAccessFor(r) == secretsScopeMasked {
+		needed := middleware.ScopeSecretsRead
+		logger.EventCtx(r.Context(), logger.LevelWarn, "secrets.denied", "auth", "api token lacks the "+needed+" scope",
+			logger.F{"code": "scope_missing", "needed": needed, "path": r.URL.Path, "what": what})
+		responder.SendErrorWithData(w, http.StatusForbidden, "api token lacks the "+needed+" scope", 4101,
+			map[string]any{"code": "scope_missing", "needed": needed})
+		return
+	}
+	responder.SendError(w, http.StatusForbidden, "only admins can unmark a secret env var")
+}
+
+// unmarkReveals lists the keys a secret_env_keys change would make readable:
+// those leaving the secret set whose value stays as stored in the resulting
+// env vars (final). Unmarking a key whose value is removed or replaced in the
+// same request reveals nothing. Env vars that aren't a JSON object can't be
+// compared, so then every unmarked key counts (maskEnvVars withholds such a
+// blob while any key is secret).
+func unmarkReveals(stored, final *string, oldKeys, newKeys map[string]bool) []string {
+	var old, next map[string]any
+	opaque := false
+	if stored != nil && *stored != "" && json.Unmarshal([]byte(*stored), &old) != nil {
+		opaque = true
+	}
+	if final != nil && *final != "" && json.Unmarshal([]byte(*final), &next) != nil {
+		opaque = true
+	}
+	var out []string
+	for k := range oldKeys {
+		if newKeys[k] {
+			continue
+		}
+		prev, had := old[k]
+		now, has := next[k]
+		if opaque || (had && has && reflect.DeepEqual(prev, now)) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // stackForUser returns the stack as the requesting user may see it.
