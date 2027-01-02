@@ -58,15 +58,20 @@ func HandleUpdateStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Secret values come back to non-admins (and to the web UI until revealed)
-	// as "***"; saving that must keep the stored value, not overwrite it.
-	envVars := body.EnvVars
-	if envVars != nil {
-		existing, err := query.GetStackByID(db.DB, id)
+	var existing *structs.Stack
+	if body.EnvVars != nil || body.SecretEnvKeys != nil {
+		existing, err = envGetStack(db.DB, id)
 		if err != nil {
 			responder.NotFound(w)
 			return
 		}
+	}
+	// Secret values come back as "***" to anyone who may not read them
+	// (canReadSecrets: non-admins, and an admin's API token without
+	// secrets:read), and to the web UI until revealed; saving that must keep
+	// the stored value, not overwrite it.
+	envVars := body.EnvVars
+	if envVars != nil {
 		merged, err := mergeMaskedEnvVars(existing.EnvVars, *envVars)
 		if err != nil {
 			responder.SendError(w, http.StatusBadRequest, err.Error())
@@ -76,31 +81,28 @@ func HandleUpdateStack(w http.ResponseWriter, r *http.Request) {
 	}
 	var secretKeys *string
 	if body.SecretEnvKeys != nil {
-		// Only admins can see secret values, so only admins may un-mark one:
-		// otherwise an editor could reveal a secret by clearing its flag.
 		norm, err := normalizeSecretKeys(*body.SecretEnvKeys)
 		if err != nil {
 			responder.SendError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Whoever may not read secrets may not un-mark one while keeping its
+		// value: that would reveal it. Un-marking a key whose value is removed
+		// or replaced in the same request reveals nothing.
 		if !canReadSecrets(r) {
-			existing, err := query.GetStackByID(db.DB, id)
-			if err != nil {
-				responder.NotFound(w)
-				return
+			final := existing.EnvVars
+			if envVars != nil {
+				final = envVars
 			}
-			next := parseSecretKeys(&norm)
-			for k := range parseSecretKeys(existing.SecretEnvKeys) {
-				if !next[k] {
-					responder.SendError(w, http.StatusForbidden, "only admins can unmark a secret env var")
-					return
-				}
+			if len(unmarkReveals(existing.EnvVars, final, parseSecretKeys(existing.SecretEnvKeys), parseSecretKeys(&norm))) > 0 {
+				refuseDeclassify(w, r, "stack secret_env_keys")
+				return
 			}
 		}
 		secretKeys = &norm
 	}
 
-	stack, err := query.UpdateStack(db.DB, id, query.UpdateStackRequest{
+	stack, err := envUpdateStack(db.DB, id, query.UpdateStackRequest{
 		Name:                 body.Name,
 		Description:          body.Description,
 		WorkerID:             body.WorkerID,
@@ -119,6 +121,6 @@ func HandleUpdateStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logAudit(r, "update", "stack", intPtr(id), nil)
+	envAudit(r, "update", "stack", intPtr(id), nil)
 	responder.New(w, stackForUser(r, stack), "stack updated")
 }

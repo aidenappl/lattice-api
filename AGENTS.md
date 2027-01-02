@@ -538,6 +538,7 @@ token it cannot verify.
    | `db:query` | `POST /admin/database-instances/{id}/query`, which **every** token with explicit scopes needs (APL-1232) |
    | `db:credentials` | the database password routes (`GET …/credentials`, `POST …/reveal`, `POST …/console`), which **every** token with explicit scopes needs; grants no method of its own (APL-1232) |
    | `containers:exec` | container shells over `/ws/admin` (the exec relay), which **every** token with explicit scopes needs; grants no method of its own (APL-1232) |
+   | `secrets:read` | secret env values (stack keys in `secret_env_keys`, global vars with `is_secret`), which **every** token with explicit scopes needs to see them unmasked; the owner must still be an admin; grants no request of its own, so pair it with `read` or `write` (APL-1232) |
 
    ⚠️ **The nil-scope exception stops at VMs.** A nil/empty, `read`, `write` or `admin` token may
    read VMs but never plan, create, change or destroy one: those need the explicit `vms:*` scope.
@@ -581,12 +582,30 @@ token it cannot verify.
      without the scope can't watch someone else's shell. A `containers:exec` token still needs
      `read` or `write` to pass DualAuth on the `/ws/admin` upgrade.
 
+   ⚠️ **Secret env values need `secrets:read` (APL-1232).** One rule, `secretsAccessFor` /
+   `canReadSecrets` in `routers/stack_secrets.go`, for stack secret env values and global secret
+   env vars alike: an **admin** sees them, except through an API token with explicit scopes that
+   lacks `secrets:read`, which gets `***` exactly as a non-admin does. A nil/empty scope token and
+   a person signed in by session go by role alone, as before. So `read`, `write,read,admin` and
+   `admin` tokens get `***`; `read,secrets:read` from an admin shows values; `secrets:read` on a
+   non-admin's token still gets `***`. Masking is silent. Such a caller can still save env vars
+   (a value sent as `***` keeps the stored one, stack and global), but may not make a secret
+   readable: un-marking a stack key (`secret_env_keys`) or setting a global's `is_secret` false
+   **while its value is kept** is refused. For an admin's token without the scope that is `403`,
+   `error_code 4101`, `data {code: "scope_missing", needed: "secrets:read"}`, warn event
+   `secrets.denied` (`refuseDeclassify`); for a non-admin, the role refusal ("only admins can
+   unmark a secret env var"). Un-marking with the value removed or replaced in the same request
+   reveals nothing and is allowed. `secrets:read` doesn't widen DualAuth's method gate, and alone
+   reaches nothing. Out of scope: literal values in compose env (containers' `env_vars`) aren't
+   declared secret anywhere and aren't masked.
+
    **No self-escalation through minting.** `POST /admin/api-tokens` stays `RequireEditor` for
    plain `read`/`write`/`admin`/unrestricted tokens (lattice-mcp's `lattice_create_api_token`
-   uses it with a token), but a token carrying **any** `servers:*`, `vms:*`, `db:*` or
-   `containers:exec` scope can only be minted by an **admin signed in by browser session**
-   (`apiTokenMintAllowed`: any scope with a `:`; otherwise `403`, `error_code 4031`), so no API
-   token, of any scope, can mint itself VM, database-query, credential or shell access. Scopes of an
+   uses it with a token), but a token carrying **any** `servers:*`, `vms:*`, `db:*`,
+   `containers:exec` or `secrets:read` scope can only be minted by an **admin signed in by browser
+   session** (`apiTokenMintAllowed`: any scope with a `:`; otherwise `403`, `error_code 4031`), so
+   no API token, of any scope, can mint itself VM, database-query, credential, shell or secret
+   access. Scopes of an
    existing token cannot be changed (there is no route for it); if one is ever added, gate it the
    same way.
 
@@ -1964,11 +1983,14 @@ Built directly from the registrations in `main.go`. `[E]` = wrapped in `RequireE
 
 **Secret stack env vars.** `stacks.secret_env_keys` (JSON array) names the `env_vars` keys that are
 secret. Every response that returns a stack (get, list, create, update, compose import, export
-import) goes through `stackForUser` (`routers/stack_secrets.go`): non-admins get those values as
-`***`, mirroring global env vars. `PUT` with `env_vars` merges against the stored object
-(`mergeMaskedEnvVars`): a key sent as `***` keeps its stored value, so an editor can save without
-having seen the secrets. Only admins may *remove* a key from `secret_env_keys` (403 otherwise),
-since un-marking would reveal it. `PUT /stacks/{id}` also takes `image_prune_keep` (see *Deploy
+import) goes through `stackForUser` (`routers/stack_secrets.go`): whoever may not read secrets
+(`canReadSecrets`: non-admins, and an admin's API token without `secrets:read`, see *Auth model*)
+gets those values as `***`, the same rule as global env vars. `PUT` with `env_vars` merges
+against the stored object (`mergeMaskedEnvVars`): a key sent as `***` keeps its stored value, so
+an editor or a scoped token can save without having seen the secrets. Only a caller who may read
+secrets may *remove* a key from `secret_env_keys` while its value is kept (`unmarkReveals`),
+since that would reveal it: 403 for a non-admin, 4101 `scope_missing` for a token without
+`secrets:read`. Removing or replacing the value in the same `PUT` is allowed. `PUT /stacks/{id}` also takes `image_prune_keep` (see *Deploy
 strategies*) and `log_lines_per_minute` (see *Container log lines are capped*). Deploys read the row directly and always get real values.
 Values are not encrypted at rest (neither are non-secret ones) — masking is about who can read
 them through the API.
@@ -1976,7 +1998,7 @@ them through the API.
 | POST | `/stacks/{id}/sync-compose` | `HandleSyncCompose` `[E]` |
 | POST | `/stacks/{id}/deploy` | `DeployHandler.HandleDeployStack` `[E]` |
 | POST | `/stacks/{id}/restart-all` / `stop-all` / `start-all` | `ContainerActionHandler.HandleRestartStack` / `HandleStopStack` / `HandleStartStack` `[E]` |
-| GET | `/stacks/{id}/export` | `HandleExportStack` `[E]` (env config plaintext for admins; secret values `***` for editors; includes `secret_env_keys`) |
+| GET | `/stacks/{id}/export` | `HandleExportStack` `[E]` (env config plaintext; secret values `***` unless `canReadSecrets`; includes `secret_env_keys`) |
 | POST | `/stacks/import-export` | `HandleImportStackExport` `[E]`. Also creates the stack's network records from `stack.compose_yaml` (`composeNetworkRequests`, same defaults as a compose import); exports don't carry networks separately |
 | POST | `/stacks/{id}/save-template` | `HandleCreateTemplateFromStack` `[E]` (secret env values are stored blank — templates are readable by every role; the key list is kept) |
 | GET / POST | `/stacks/{id}/deploy-tokens` | `HandleListDeployTokens` / `HandleCreateDeployToken` `[A]` |
@@ -2095,7 +2117,7 @@ wiped the bucket, region and keys and silently broke every backup to that destin
 | GET / POST / PUT / DELETE | `/users`, `/users/{id}` | `HandleGetUsers` / `HandleCreateUser` / `HandleUpdateUser` / `HandleDeleteUser` `[A]` |
 | GET / POST / PUT / DELETE | `/webhooks`, `/webhooks/{id}` | `HandleListWebhooks` / `HandleCreateWebhook` / `HandleUpdateWebhook` / `HandleDeleteWebhook` `[A]` |
 | POST | `/webhooks/{id}/test` | `HandleTestWebhook` `[A]` |
-| GET / POST / PUT / DELETE | `/env-vars`, `/env-vars/{id}` | `HandleListGlobalEnvVars` / `HandleCreateGlobalEnvVar` `[A]` / `HandleUpdateGlobalEnvVar` `[A]` / `HandleDeleteGlobalEnvVar` `[A]` |
+| GET / POST / PUT / DELETE | `/env-vars`, `/env-vars/{id}` | `HandleListGlobalEnvVars` / `HandleCreateGlobalEnvVar` `[A]` / `HandleUpdateGlobalEnvVar` `[A]` / `HandleDeleteGlobalEnvVar` `[A]`. Secret values (`is_secret`) are `***` in the list and the create answer unless `canReadSecrets` (an admin; a scoped token also needs `secrets:read`). `PUT` with `value: "***"` on a secret keeps the stored value; `is_secret: false` without a new value is refused to a token without `secrets:read` (4101) |
 | GET / POST / DELETE | `/templates`, `/templates/{id}` | `HandleListTemplates` / `HandleCreateTemplate` `[E]` / `HandleDeleteTemplate` `[E]` |
 | GET | `/audit-log` | `HandleGetAuditLog` `[A]`. Filters: `user_id`, `action`, `resource_type`, `resource_id`, `q` (substring of action / resource type / details / IP, LIKE wildcards escaped), `from` / `to` (RFC 3339, `to` exclusive), `limit` / `offset` |
 | GET / PUT | `/sso-config` | `HandleGetSSOConfig` `[A]` / `HandleUpdateSSOConfig` `[A]` |
