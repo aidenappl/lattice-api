@@ -42,7 +42,7 @@ func serversDB(t *testing.T) *sql.DB {
 	if _, err := conn.Exec(`CREATE TABLE workers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL, active TINYINT(1) NOT NULL DEFAULT 1)`); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{"030_servers.sql", "031_server_metrics.sql", "032_vms.sql", "033_agent_vm_controls.sql", "034_server_operations.sql", "035_server_images.sql", "036_server_ops_move.sql", "037_agent_outdated.sql", "038_vm_token_rotation.sql", "039_maint_helper.sql"} {
+	for _, file := range []string{"030_servers.sql", "031_server_metrics.sql", "032_vms.sql", "033_agent_vm_controls.sql", "034_server_operations.sql", "035_server_images.sql", "036_server_ops_move.sql", "037_agent_outdated.sql", "038_vm_token_rotation.sql", "039_maint_helper.sql", "040_vm_origin.sql"} {
 		mig, err := os.ReadFile("../db/migrations/" + file)
 		if err != nil {
 			t.Fatal(err)
@@ -234,9 +234,31 @@ func TestServersSnapshotsAndReports(t *testing.T) {
 	}
 
 	lvm := 3
-	vms := []structs.ServerVM{{HVID: "g1", Name: "a", VCPUs: 4, StartupMB: 4096, LatticeVMID: &lvm, Managed: true}, {HVID: "g2", Name: "b"}}
+	vms := []structs.ServerVM{{HVID: "g1", Name: "a", VCPUs: 4, StartupMB: 4096, LatticeVMID: &lvm, Managed: true,
+		IPs: []string{"10.15.10.50"}, MACs: []string{"00:15:5d:0a:0b:0c"}}, {HVID: "g2", Name: "b"}, {HVID: "g3", Name: "c", IPs: []string{}}}
 	if err := ReplaceServerVMs(conn, id, vms, now); err != nil {
 		t.Fatal(err)
+	}
+	// APL-1369: ips/macs round-trip; not reported stays nil, reported-empty stays [].
+	all, err := ListServerVMs(conn, id)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("vms = %+v, %v", all, err)
+	}
+	for _, v := range all {
+		switch v.HVID {
+		case "g1":
+			if len(v.IPs) != 1 || v.IPs[0] != "10.15.10.50" || len(v.MACs) != 1 || v.MACs[0] != "00:15:5d:0a:0b:0c" {
+				t.Errorf("g1 ips/macs = %v %v", v.IPs, v.MACs)
+			}
+		case "g2":
+			if v.IPs != nil || v.MACs != nil {
+				t.Errorf("g2 not reported = %v %v", v.IPs, v.MACs)
+			}
+		case "g3":
+			if v.IPs == nil || len(v.IPs) != 0 {
+				t.Errorf("g3 reported empty = %#v", v.IPs)
+			}
+		}
 	}
 	if err := ReplaceServerVMs(conn, id, vms[:1], now); err != nil {
 		t.Fatal(err)

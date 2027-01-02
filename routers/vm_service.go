@@ -82,7 +82,7 @@ type VMGuard func(ctx context.Context, req VMGuardRequest) error
 
 // VMService provisions and tracks VMs.
 type VMService struct {
-	HostHub         *socket.HostHub
+	HostHub         HostCommander
 	AdminHub        *socket.AdminHub
 	Unifi           *unifi.Client
 	OrchestratorURL string
