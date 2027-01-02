@@ -1116,9 +1116,14 @@ status, current `step`, JSON `steps` log, `report`; migration 036 adds `move_sta
     `memory_estimate_source` (`EstimateStackMemoryMB`): `limits`, the sum over its compose
     services of `deploy.resources.limits.memory` (else `mem_limit`) times `deploy.replicas`, used
     only when **every** service sets one (binary units: `512m`, `1.5g`, `256MiB`; a bare number is
-    bytes); else `stats`, the sum of its containers' latest `container_metrics.mem_usage_mb`
-    (by container id, else name; `GetLatestWorkerContainerMetrics`); else `default`,
-    `DefaultStackMemoryMB` = **512**.
+    bytes); else `stats`, the sum of its containers' **peak** `container_metrics.mem_usage_mb`
+    over the last **15 minutes** (by container id, else name); else `default`,
+    `DefaultStackMemoryMB` = **512**. The stats come from **one bounded query for all affected
+    workers** (`ListRecentContainerMemory`: `worker_id IN (...) AND recorded_at >= NOW() -
+    INTERVAL 15 MINUTE`, a range on `idx_cm_worker_recorded`, today's partitions only). Never
+    use `GetLatestWorkerContainerMetrics` here: it groups a worker's whole 7-day history, and once
+    per affected worker it made Sterling's plan take 17-21 s in v1.22.0 (11 ms vs 7-8 s on
+    8 M rows: `TestRecentContainerMemoryAtScale`).
   - The movable stacks are assigned greedily, **largest estimate first** (ties: lowest stack id),
     each to the target with the **most free memory left** after the assignments before it (ties:
     lowest `worker_id`), among its `targets` (connected, active, on another server, meeting its
@@ -2707,6 +2712,10 @@ DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/'
 # APL-1388/1389: accept_stateful_downtime (041, 4116 plan_mismatch), pinned move targets
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run 'TestServerOperationsWithDB|TestPatchRun|TestRunRoutes|TestPlanRoutes' -v ./routers/
+# APL-1389: the planner's bounded container memory read; LATTICE_PERF=1 also seeds ~8 M
+# container_metrics rows (~1 min) and logs the old vs new read on a plain and a partitioned table
+DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' LATTICE_PERF=1 \
+  go test -tags integration -timeout 30m -run 'TestListRecentContainerMemory|TestRecentContainerMemoryAtScale' -v ./query/
 # APL-931: maint_helper ingest and server detail (039), 4114 maint_helper_missing
 DATABASE_DSN=x JWT_SIGNING_KEY=x LATTICE_TEST_DSN='root:x@tcp(127.0.0.1:33991)/' \
   go test -tags integration -run MaintHelper -v ./routers/

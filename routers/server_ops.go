@@ -285,6 +285,7 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, o PlanOptions) (
 		}
 	}
 	active := true
+	usage := recentContainerMemory(affected)
 	for _, wid := range affected {
 		id := wid
 		stacks, err := query.ListStacks(db.DB, query.ListStacksRequest{WorkerID: &id, Active: &active, Limit: 500})
@@ -293,7 +294,6 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, o PlanOptions) (
 		}
 		if stacks != nil {
 			in.Stacks[id] = *stacks
-			usage := workerContainerMemory(id)
 			for _, st := range *stacks {
 				containers, err := query.ListContainersByStack(db.DB, st.ID)
 				if err != nil {
@@ -309,7 +309,7 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, o PlanOptions) (
 				}
 				in.MoveBlockers[st.ID] = reasons
 				in.RecordEphemeral[st.ID] = ephemeral
-				if mb, ok := stackMemoryUse(cs, usage); ok {
+				if mb, ok := stackMemoryUse(cs, usage[id]); ok {
 					in.StackMemoryMB[st.ID] = mb
 				}
 			}
@@ -321,32 +321,45 @@ func (s *ServerOps) planInput(kind string, srv *structs.Server, o PlanOptions) (
 	return in, nil
 }
 
-// containerUsage is a worker's latest container memory samples, by
-// container id and by name.
+// containerUsage is a worker's recent peak container memory, by container
+// id and by name.
 type containerUsage struct {
 	byID   map[int]float64
 	byName map[string]float64
 }
 
-// workerContainerMemory reads a worker's latest container memory samples
-// (APL-1389). An error reads as none: the estimate falls back.
-func workerContainerMemory(workerID int) containerUsage {
-	u := containerUsage{byID: map[int]float64{}, byName: map[string]float64{}}
-	rows, err := query.GetLatestWorkerContainerMetrics(db.DB, workerID)
+// recentContainerMemory reads the affected workers' peak container memory
+// over the last RecentContainerMemoryMinutes, in one bounded query
+// (APL-1389). An error reads as none: the estimates fall back.
+func recentContainerMemory(workerIDs []int) map[int]containerUsage {
+	rows, err := query.ListRecentContainerMemory(db.DB, workerIDs, query.RecentContainerMemoryMinutes)
 	if err != nil {
-		logger.Warn("server", "plan: container metrics unavailable", logger.F{"worker_id": workerID, "error": err})
-		return u
+		logger.Warn("server", "plan: container metrics unavailable", logger.F{"worker_ids": workerIDs, "error": err})
+		return map[int]containerUsage{}
 	}
+	return containerUsageByWorker(rows)
+}
+
+// containerUsageByWorker indexes recent container memory by worker, then
+// container id and name; a key seen twice (a container recreated under a
+// new id, or a rolling deploy's "-lattice-updating" copy under the same id)
+// keeps the larger value.
+func containerUsageByWorker(rows []query.ContainerMemory) map[int]containerUsage {
+	out := map[int]containerUsage{}
 	for _, m := range rows {
-		if m.MemUsageMB == nil {
-			continue
+		u, ok := out[m.WorkerID]
+		if !ok {
+			u = containerUsage{byID: map[int]float64{}, byName: map[string]float64{}}
+			out[m.WorkerID] = u
 		}
-		if m.ContainerID != nil {
-			u.byID[*m.ContainerID] = *m.MemUsageMB
+		if m.ContainerID != nil && m.MaxMemUsageMB > u.byID[*m.ContainerID] {
+			u.byID[*m.ContainerID] = m.MaxMemUsageMB
 		}
-		u.byName[m.ContainerName] = *m.MemUsageMB
+		if m.MaxMemUsageMB > u.byName[m.ContainerName] {
+			u.byName[m.ContainerName] = m.MaxMemUsageMB
+		}
 	}
-	return u
+	return out
 }
 
 // stackMemoryUse sums a stack's containers' recent memory use; false when

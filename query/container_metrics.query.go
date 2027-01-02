@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -174,8 +175,59 @@ func ListContainerMetricsByName(engine db.Queryable, workerID int, containerName
 	return metrics, rows.Err()
 }
 
+// ContainerMemory is a container's peak memory use over a recent window.
+type ContainerMemory struct {
+	WorkerID      int
+	ContainerID   *int
+	ContainerName string
+	MaxMemUsageMB float64
+}
+
+// RecentContainerMemoryMinutes is the window the patch planner estimates a
+// stack's memory from (APL-1389).
+const RecentContainerMemoryMinutes = 15
+
+// ListRecentContainerMemory returns each container's peak mem_usage_mb over
+// the last `minutes` minutes on the given workers, in one statement. The
+// window is by the database clock (recorded_at defaults to
+// CURRENT_TIMESTAMP), so it is an index range on idx_cm_worker_recorded
+// (worker_id, recorded_at) per worker, and prunes to today's partitions when
+// the table is partitioned by day. It never reads older history: the patch
+// planner's per-worker GetLatestWorkerContainerMetrics, which groups a
+// worker's whole retention, made Sterling's plan take 17-21 s (APL-1389).
+func ListRecentContainerMemory(engine db.Queryable, workerIDs []int, minutes int) ([]ContainerMemory, error) {
+	if len(workerIDs) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(workerIDs)+1)
+	for _, id := range workerIDs {
+		args = append(args, id)
+	}
+	args = append(args, minutes)
+	rows, err := engine.Query(`SELECT worker_id, container_id, container_name, MAX(mem_usage_mb)
+		FROM container_metrics
+		WHERE worker_id IN (?`+strings.Repeat(",?", len(workerIDs)-1)+`)
+			AND recorded_at >= NOW() - INTERVAL ? MINUTE AND mem_usage_mb IS NOT NULL
+		GROUP BY worker_id, container_id, container_name`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query recent container memory: %w", err)
+	}
+	defer rows.Close()
+	var out []ContainerMemory
+	for rows.Next() {
+		var m ContainerMemory
+		if err := rows.Scan(&m.WorkerID, &m.ContainerID, &m.ContainerName, &m.MaxMemUsageMB); err != nil {
+			return nil, fmt.Errorf("failed to scan recent container memory: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // GetLatestWorkerContainerMetrics returns the most recent metrics row for each
 // container on a given worker, giving an instant snapshot of resource usage.
+// It groups the worker's whole history: fine once for the worker page, too
+// slow to repeat (the patch planner uses ListRecentContainerMemory).
 func GetLatestWorkerContainerMetrics(engine db.Queryable, workerID int) ([]structs.ContainerMetrics, error) {
 	// Use a self-join to pick the MAX(id) per container_name for this worker,
 	// then fetch the full row. This avoids a correlated subquery per row.
