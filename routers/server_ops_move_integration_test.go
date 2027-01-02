@@ -262,8 +262,12 @@ func TestPatchRunMovesEphemeralVolumeStacks(t *testing.T) {
 			t.Errorf("Forta's move: %+v", m)
 		}
 	}
-	if !strings.Contains(string(op.Report), `"ephemeral_volumes":["forta-monitor-spool"]`) {
+	if !strings.Contains(strings.ReplaceAll(string(op.Report), " ", ""), `"ephemeral_volumes":["forta-monitor-spool"]`) {
 		t.Errorf("report JSON: %s", op.Report)
+	}
+	// MariaDB stores JSON with its own spacing.
+	if !strings.Contains(strings.ReplaceAll(string(op.Steps), " ", ""), `"ephemeral_volumes":["forta-monitor-spool"]`) {
+		t.Errorf("the move_stack step names the volume: %s", op.Steps)
 	}
 }
 

@@ -1060,7 +1060,9 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   {server_ids}` for a rolling run): the updates to install (or the licence and rearms left),
   `managed_vms` with their host state, the `workers` that go down (bound by `workers.server_id` or
   living on the server's VMs) with their active stacks and managed databases, and for each stack
-  `movable`, `reasons` (named volumes, mounted volumes, no fitting target) and `targets` (connected
+  `movable`, `reasons` (named volumes holding data, bind mounts, no fitting target),
+  `ephemeral_volumes` (named volumes recreated empty when it moves, `[]` when none; see *Ephemeral
+  volumes* below) and `targets` (connected
   active workers on **another** server meeting its placement constraints). In a rolling run a target
   on another server of the same run is flagged `in_rolling_set`, and a stack whose only targets are
   there gets `only_targets_in_rolling_set`, so both servers are never planned down together.
@@ -1088,10 +1090,12 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   reported none). **Target rule** (`ChooseMoveTarget`): among the stack's `targets` (connected,
   active, on another server, meeting its placement constraints) and never one `in_rolling_set`, the
   most `free_memory_mb`; no metrics ranks last; a tie goes to the lowest `worker_id`
-  (deterministic). A stack moves only if `movable`: its compose has **no named volumes and no bind
-  or volume mounts** (labels can't override this), none of its containers' records mount volumes,
-  it has no stack volumes, it is not stopped on purpose (moving would start it), and it has a
-  target. Anything else (and every managed database) is still a blocker: `"stack <name> is on
+  (deterministic). A stack moves only if `movable`: its compose has **no bind mounts and no named or
+  anonymous volumes except ephemeral ones** (below), its containers' records mount only ephemeral
+  volumes, its stack volume rows are ephemeral, it is not stopped on purpose (moving would start
+  it), and it has a target. A stack that will move with ephemeral volumes gets `move_note: "moves
+  (ephemeral volumes recreated empty)"` (`EphemeralMoveNote`). Anything else (and every managed
+  database) is still a blocker: `"stack <name> is on
   worker <worker> and can't be moved automatically (<reasons>): move it by hand first"`, and the run
   answers `409` exactly as without the flag (`data.refusals`, plus `data.move_stateless`).
   - **At run time** the run starts with step `move_stacks` (`RunSteps(kind, true)`), **before
@@ -1109,12 +1113,31 @@ migration 036 adds `move_stateless`). **Session admin only** (`RequireSessionAdm
   - **A failed move** stops the moves and ends the run `failed_blocked` (P2) with **no host command
     sent and maintenance never turned on** (`report.maintenance_left_on: false`). Stacks already
     moved stay moved and are never moved back: `report.moved_stacks` lists them
-    (`[{stack_id, name, from_worker_id, to_worker_id, to_worker_name, deployment_id, status:
-    "moved"}]`) and `report.move_failed` the failure (`stage`: `precheck` (source or target not
+    (`[{stack_id, name, from_worker_id, to_worker_id, to_worker_name, ephemeral_volumes?,
+    deployment_id, status: "moved"}]`) and `report.move_failed` the failure (`stage`: `precheck` (source or target not
     connected; nothing touched), `set_worker`, `deploy`, `wait_deployed` or `remove_old`; `error`;
     `worker_reverted`). Only a deploy that was refused or ended `failed`/`rolled_back` sets the
     stack's `worker_id` back to the source (its old containers still run there; nothing is
     redeployed); a deployment still in flight at the timeout is left on the target.
+  - **Ephemeral volumes** (APL-1376, `routers/ephemeral_volumes.go`, `ClassifyStackVolumes`, pure
+    and table-tested). Some named volumes hold only data that may be lost: go-monitor spools (unsent
+    telemetry) and build caches. A named volume is ephemeral when its **top-level compose entry**
+    has the label `lattice.ephemeral: "true"` (map form, or list form `lattice.ephemeral=true`);
+    without the label, when **every** mount of it targets `/var/lib/monitor-spool`, `/app/spool` or
+    a path ending in `/.next/cache` (`DefaultEphemeralTargets`, `IsDefaultEphemeralTarget`; the
+    target is `path.Clean`ed). The label `"false"` opts a volume out of that rule; any other value
+    is a blocker (`volume <name>: lattice.ephemeral must be "true" or "false"`). **Always
+    blocking:** bind mounts (short `./x:/y`, `/x:/y`, `~`, `${VAR}` sources, or long `type: bind`),
+    even at a spool path; external volumes, even labelled; anonymous volumes outside the rule; a
+    volume also mounted at a non-ephemeral path (`named volumes: <names>`). `tmpfs` mounts and
+    unused top-level volumes never block. Container records (`containers.volumes`, `{source:
+    "target[:mode]"}`) and stack volume rows (`name`, `mount_path`) are judged by the same labels
+    (`RecordMountBlockers`, `StackVolumeRowEphemeral`). A moved stack's volumes are created empty
+    on the target by the deploy; the source worker keeps its copy (the old containers are removed,
+    the volumes are not), so a spool left there is sent if the stack ever moves back. The
+    `move_stack` step detail, the `server.patch.move.*` events and `report.moved_stacks` carry
+    `ephemeral_volumes`. Cache volumes at other paths (e.g. `sites-cache` at `/var/cache/sites`)
+    need the label.
   - While a stack moves, and for 30 minutes after, the source worker's `container_status` and
     `container_sync` reports about that stack are ignored (`StackMovedAwayFrom`): the old and new
     containers share names, and the old one's removal must not mark the new one stopped.

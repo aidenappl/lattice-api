@@ -779,6 +779,10 @@ func (s *ServerOps) moveStacks(ctx context.Context, r *opRun) (map[string]any, e
 		f := logger.F{"operation_id": r.op.ID, "plan_id": r.op.PlanID, "kind": r.op.Kind, "server_id": r.op.ServerID,
 			"stack_id": m.StackID, "stack": m.Name, "from_worker_id": m.FromWorker, "to_worker_id": m.ToWorker, "status": status}
 		stepDetail := map[string]any{"stack_id": m.StackID, "stack": m.Name, "from_worker_id": m.FromWorker, "to_worker_id": m.ToWorker}
+		if len(m.EphemeralVolumes) > 0 {
+			// APL-1376: these start empty on the target.
+			f["ephemeral_volumes"], stepDetail["ephemeral_volumes"] = m.EphemeralVolumes, m.EphemeralVolumes
+		}
 		for k, v := range detail {
 			f[k] = v
 			stepDetail[k] = v
