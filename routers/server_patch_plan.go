@@ -80,6 +80,9 @@ type PlanVM struct {
 	State    string `json:"state"` // as the host reports it
 	Running  bool   `json:"running"`
 	WorkerID *int   `json:"worker_id"`
+	// Origin is created or adopted (APL-1369). Both are stopped and started
+	// around the reboot, and their workers go down with the server.
+	Origin string `json:"origin"`
 }
 
 // PlanUnmanagedVM is a VM Lattice does not manage: host_reboot does not
@@ -111,9 +114,13 @@ type ServerOpPlan struct {
 	Licence        *socket.HostLicence `json:"licence,omitempty"`
 	ManagedVMs     []PlanVM            `json:"managed_vms"`
 	Workers        []PlanWorker        `json:"workers"`
-	UnmanagedVMs   []PlanUnmanagedVM   `json:"unmanaged_vms"`
-	RequiresAck    bool                `json:"requires_unmanaged_ack"`
-	Blockers       []string            `json:"blockers"`
+	// GoingDownVMs names the adopted VMs with no worker (APL-1369): they
+	// run something Lattice doesn't manage, which goes down with the server
+	// (their workers, when bound, are in Workers instead).
+	GoingDownVMs []string          `json:"going_down_vms"`
+	UnmanagedVMs []PlanUnmanagedVM `json:"unmanaged_vms"`
+	RequiresAck  bool              `json:"requires_unmanaged_ack"`
+	Blockers     []string          `json:"blockers"`
 	// MaintHelper is the server's maint_helper (APL-931; null: unknown);
 	// missing is a blocker. Warnings do not block (an outdated helper).
 	MaintHelper       *string      `json:"maint_helper"`
@@ -249,7 +256,7 @@ func ChooseMoveTarget(targets []PlanTarget) *PlanTarget {
 // BuildServerOpPlan plans a patch or rearm of one server.
 func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 	p := ServerOpPlan{Kind: in.Kind, MoveStateless: in.MoveStateless, ServerID: in.Server.ID, ServerName: in.Server.Name, Licence: in.Licence,
-		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{},
+		Updates: []PlanUpdate{}, ManagedVMs: []PlanVM{}, Workers: []PlanWorker{}, GoingDownVMs: []string{}, UnmanagedVMs: []PlanUnmanagedVM{}, Blockers: []string{},
 		MaintHelper: in.Server.MaintHelper, Warnings: []string{}}
 	block := func(msg string) { p.Blockers = append(p.Blockers, msg) }
 
@@ -325,16 +332,26 @@ func BuildServerOpPlan(in ServerOpPlanInput) ServerOpPlan {
 	}
 	vmByWorker := map[int]int{}
 	for _, v := range in.LatticeVMs {
-		pv := PlanVM{VMID: v.ID, Name: v.Name, Status: v.Status, WorkerID: v.WorkerID}
+		pv := PlanVM{VMID: v.ID, Name: v.Name, Status: v.Status, WorkerID: v.WorkerID, Origin: v.Origin}
+		if pv.Origin == "" {
+			pv.Origin = structs.VM_ORIGIN_CREATED
+		}
 		if o, ok := observed[v.ID]; ok {
 			pv.State = derefStr(o.State)
 			pv.Running = stateRunning(pv.State)
 		}
 		p.ManagedVMs = append(p.ManagedVMs, pv)
+		// A worker on an adopted VM goes down like one on a created VM (and
+		// move_stateless drains it the same way); an adopted VM with no
+		// worker is named on its own.
 		if v.WorkerID != nil {
 			vmByWorker[*v.WorkerID] = v.ID
+		} else if v.Adopted() {
+			p.GoingDownVMs = append(p.GoingDownVMs, v.Name)
 		}
 	}
+
+	sort.Strings(p.GoingDownVMs)
 
 	workers := map[int]PlanInputWorker{}
 	for _, w := range in.Workers {

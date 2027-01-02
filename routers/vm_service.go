@@ -1130,6 +1130,9 @@ func ResizeDelta(cur, next VMSpec) VMSpec {
 // Resize changes a VM's vCPU, RAM or disk (disks only grow). The growth must
 // fit, checked under the server lock.
 func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, req VMSpec) (fit *FitResult, err error) {
+	if r := AdoptedRefusal(vm, "resize"); r != nil {
+		return nil, r
+	}
 	if vm.Status != structs.VM_ONLINE && vm.Status != structs.VM_STOPPED {
 		return nil, vmErr(409, "only an online or stopped vm can be resized")
 	}
@@ -1230,6 +1233,10 @@ func (s *VMService) Resize(ctx context.Context, actor VMActor, vm *structs.VM, r
 // (its seed carries a revoked token), then provisioning starts over with a
 // new token and attempt number.
 func (s *VMService) Retry(ctx context.Context, actor VMActor, vm *structs.VM) error {
+	// Retry starts with vm_delete: never for a VM Lattice didn't build.
+	if r := AdoptedRefusal(vm, "retry"); r != nil {
+		return r
+	}
 	if vm.Status != structs.VM_FAILED {
 		return vmErr(409, "only a failed vm can be retried")
 	}
@@ -1269,6 +1276,9 @@ func (s *VMService) Destroy(ctx context.Context, actor VMActor, vm *structs.VM, 
 	// would otherwise leave the VM stuck.
 	if vm.Status == structs.VM_DESTROYED {
 		return vmErr(409, "the vm is already destroyed")
+	}
+	if r := AdoptedRefusal(vm, "destroy"); r != nil {
+		return r
 	}
 	// Scope and ownership before anything about the VM is revealed.
 	if err := s.guard(ctx, VMGuardRequest{Op: "destroy", Actor: actor, VM: vm}); err != nil {
